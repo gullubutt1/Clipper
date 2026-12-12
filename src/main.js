@@ -1,0 +1,403 @@
+// Reel Studio — desktop shell.
+// On first launch it installs its own Python engine (uv -> Python 3.11 -> packages
+// -> FFmpeg -> speech model), so users never open a terminal.
+
+const { app, BrowserWindow, ipcMain, dialog, shell, net } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const { spawn } = require('child_process');
+
+const ENGINE_VERSION = 1; // bump when the package list changes, to re-run setup
+const PYTHON_VERSION = '3.11';
+const PACKAGES = ['yt-dlp', 'faster-whisper', 'static-ffmpeg'];
+
+let win = null;
+
+// ------------------------------------------------------------------ paths
+
+const root = () => path.join(app.getPath('userData'), 'engine');
+const P = {
+  uvDir: () => path.join(root(), 'uv'),
+  pythonDir: () => path.join(root(), 'python'),
+  venv: () => path.join(root(), 'venv'),
+  cache: () => path.join(root(), 'cache'),
+  models: () => path.join(root(), 'models'),
+  work: () => path.join(root(), 'work'),
+  stamp: () => path.join(root(), 'ready.json'),
+  log: () => path.join(root(), 'setup-log.txt'),
+  settings: () => path.join(app.getPath('userData'), 'settings.json'),
+  venvPython: () =>
+    process.platform === 'win32'
+      ? path.join(root(), 'venv', 'Scripts', 'python.exe')
+      : path.join(root(), 'venv', 'bin', 'python'),
+  engineScript: () =>
+    app.isPackaged
+      ? path.join(process.resourcesPath, 'engine', 'engine.py')
+      : path.join(__dirname, '..', 'engine', 'engine.py'),
+};
+
+// ------------------------------------------------------------------ settings
+
+function defaultSettings() {
+  return {
+    outDir: path.join(app.getPath('videos'), 'Reel Studio'),
+    captions: true,
+    model: 'small',
+    language: 'auto',
+    wordsPerLine: 3,
+    uppercase: true,
+    highlight: '#FFE14D',
+    font: 'Arial Black',
+    cookiesBrowser: 'none',
+  };
+}
+
+function loadSettings() {
+  try {
+    return { ...defaultSettings(), ...JSON.parse(fs.readFileSync(P.settings(), 'utf8')) };
+  } catch {
+    return defaultSettings();
+  }
+}
+
+function saveSettings(s) {
+  const merged = { ...loadSettings(), ...s };
+  fs.mkdirSync(path.dirname(P.settings()), { recursive: true });
+  fs.writeFileSync(P.settings(), JSON.stringify(merged, null, 2));
+  return merged;
+}
+
+function engineReady() {
+  try {
+    const s = JSON.parse(fs.readFileSync(P.stamp(), 'utf8'));
+    return s.version === ENGINE_VERSION && fs.existsSync(P.venvPython());
+  } catch {
+    return false;
+  }
+}
+
+// ------------------------------------------------------------------ helpers
+
+function send(channel, payload) {
+  if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+}
+
+function appendLog(line) {
+  try {
+    fs.appendFileSync(P.log(), line + '\n');
+  } catch {}
+}
+
+function engineEnv() {
+  return {
+    ...process.env,
+    UV_PYTHON_INSTALL_DIR: P.pythonDir(),
+    UV_CACHE_DIR: P.cache(),
+    HF_HOME: P.models(),
+    PYTHONUNBUFFERED: '1',
+    PYTHONIOENCODING: 'utf-8',
+  };
+}
+
+// Run a program, stream its output lines, reject with the last lines on failure.
+function run(cmd, args, { onLine, cwd } = {}) {
+  return new Promise((resolve, reject) => {
+    const tail = [];
+    const child = spawn(cmd, args, { cwd, env: engineEnv(), windowsHide: true });
+    const handle = (buf) => {
+      for (const raw of buf.toString().split(/\r?\n|\r/)) {
+        const line = raw.trim();
+        if (!line) continue;
+        tail.push(line);
+        if (tail.length > 30) tail.shift();
+        appendLog(line);
+        onLine && onLine(line);
+      }
+    };
+    child.stdout.on('data', handle);
+    child.stderr.on('data', handle);
+    child.on('error', reject);
+    child.on('close', (code) =>
+      code === 0 ? resolve() : reject(new Error(`${path.basename(cmd)} failed:\n${tail.join('\n')}`))
+    );
+  });
+}
+
+async function download(url, dest, onProgress) {
+  const res = await net.fetch(url); // follows redirects, respects system proxy
+  if (!res.ok) throw new Error(`Download failed (${res.status}): ${url}`);
+  const total = Number(res.headers.get('content-length')) || 0;
+  const out = fs.createWriteStream(dest);
+  const reader = res.body.getReader();
+  let done = 0;
+  for (;;) {
+    const { value, done: finished } = await reader.read();
+    if (finished) break;
+    done += value.length;
+    if (!out.write(Buffer.from(value))) await new Promise((r) => out.once('drain', r));
+    if (total) onProgress((done / total) * 100);
+  }
+  await new Promise((r, j) => out.end((e) => (e ? j(e) : r())));
+}
+
+function uvAssetName() {
+  const arm = process.arch === 'arm64';
+  if (process.platform === 'win32')
+    return arm ? 'uv-aarch64-pc-windows-msvc.zip' : 'uv-x86_64-pc-windows-msvc.zip';
+  if (process.platform === 'darwin')
+    return arm ? 'uv-aarch64-apple-darwin.tar.gz' : 'uv-x86_64-apple-darwin.tar.gz';
+  return arm ? 'uv-aarch64-unknown-linux-gnu.tar.gz' : 'uv-x86_64-unknown-linux-gnu.tar.gz';
+}
+
+function findFile(dir, name) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const hit = findFile(full, name);
+      if (hit) return hit;
+    } else if (entry.name === name) return full;
+  }
+  return null;
+}
+
+// ------------------------------------------------------------------ setup
+
+let setupRunning = false;
+
+async function runSetup() {
+  if (setupRunning) return { ok: false, error: 'Setup is already running.' };
+  setupRunning = true;
+  fs.mkdirSync(root(), { recursive: true });
+  fs.writeFileSync(P.log(), `Reel Studio setup — ${new Date().toISOString()}\n`);
+  const step = (id, status, extra = {}) => send('setup:progress', { id, status, ...extra });
+  let current = 'uv';
+
+  try {
+    // 1. uv (Python package manager)
+    step('uv', 'active', { message: 'Downloading uv' });
+    const uvName = process.platform === 'win32' ? 'uv.exe' : 'uv';
+    let uv = fs.existsSync(P.uvDir()) ? findFile(P.uvDir(), uvName) : null;
+    if (!uv) {
+      fs.mkdirSync(P.uvDir(), { recursive: true });
+      const asset = uvAssetName();
+      const archive = path.join(P.uvDir(), asset);
+      await download(`https://github.com/astral-sh/uv/releases/latest/download/${asset}`, archive, (pct) =>
+        step('uv', 'active', { pct, message: 'Downloading uv' })
+      );
+      // Windows 10+ ships tar.exe, which also opens .zip files.
+      await run('tar', ['-xf', archive, '-C', P.uvDir()]);
+      uv = findFile(P.uvDir(), uvName);
+      if (!uv) throw new Error('uv was downloaded but could not be unpacked.');
+      if (process.platform !== 'win32') fs.chmodSync(uv, 0o755);
+    }
+    step('uv', 'done');
+
+    // 2. Python
+    current = 'python';
+    step('python', 'active', { message: `Installing Python ${PYTHON_VERSION}` });
+    await run(uv, ['python', 'install', PYTHON_VERSION], { onLine: (l) => step('python', 'active', { log: l }) });
+    fs.rmSync(P.venv(), { recursive: true, force: true });
+    await run(uv, ['venv', P.venv(), '--python', PYTHON_VERSION]);
+    step('python', 'done');
+
+    // 3. Packages
+    current = 'packages';
+    step('packages', 'active', { message: 'Installing engine packages (this is the big one)' });
+    await run(uv, ['pip', 'install', '--python', P.venvPython(), ...PACKAGES], {
+      onLine: (l) => step('packages', 'active', { log: l }),
+    });
+    step('packages', 'done');
+
+    // 4 + 5. FFmpeg and speech model (done by the engine itself)
+    current = 'ffmpeg';
+    step('ffmpeg', 'active', { message: 'Downloading FFmpeg' });
+    await runEngine(['selfcheck', '--model', loadSettings().model, '--models-dir', P.models()], {
+      onProgress: (m) => {
+        if (m.step === 'model' && current !== 'model') {
+          step('ffmpeg', 'done');
+          current = 'model';
+        }
+        step(current, m.pct === 100 ? 'done' : 'active', { message: m.message });
+      },
+      onLog: (l) => step(current, 'active', { log: l }),
+    });
+    step('model', 'done');
+
+    fs.writeFileSync(P.stamp(), JSON.stringify({ version: ENGINE_VERSION, at: new Date().toISOString() }));
+    return { ok: true };
+  } catch (err) {
+    appendLog('ERROR: ' + err.message);
+    step(current, 'error', { message: err.message });
+    return { ok: false, error: err.message };
+  } finally {
+    setupRunning = false;
+  }
+}
+
+// ------------------------------------------------------------------ engine
+
+let currentChild = null;
+
+function runEngine(args, { onProgress, onLog } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(P.venvPython(), [P.engineScript(), ...args], { env: engineEnv(), windowsHide: true });
+    currentChild = child;
+    let result = null;
+    let error = null;
+    let stdoutBuf = '';
+    const tail = [];
+
+    child.stdout.on('data', (buf) => {
+      stdoutBuf += buf.toString();
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop();
+      for (const line of lines) {
+        let msg = null;
+        try {
+          msg = line.startsWith('{') ? JSON.parse(line) : null;
+        } catch {}
+        if (!msg) {
+          onLog && onLog(line);
+          continue;
+        }
+        if (msg.type === 'progress') onProgress && onProgress(msg);
+        else if (msg.type === 'done') result = msg;
+        else if (msg.type === 'error') error = msg.message;
+      }
+    });
+    child.stderr.on('data', (buf) => {
+      for (const raw of buf.toString().split(/\r?\n|\r/)) {
+        const line = raw.trim();
+        if (!line) continue;
+        tail.push(line);
+        if (tail.length > 20) tail.shift();
+        appendLog(line);
+        onLog && onLog(line);
+      }
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      currentChild = null;
+      if (result && code === 0) resolve(result);
+      else reject(new Error(error || (code === null ? 'Stopped.' : tail.join('\n') || `Engine exited (${code})`)));
+    });
+  });
+}
+
+// ------------------------------------------------------------------ job queue
+
+const jobs = [];
+let queueRunning = false;
+let nextId = 1;
+
+function updateJob(job, patch) {
+  Object.assign(job, patch);
+  send('job:update', { ...job });
+}
+
+async function runQueue() {
+  if (queueRunning) return;
+  queueRunning = true;
+  try {
+    for (;;) {
+      const job = jobs.find((j) => j.status === 'queued');
+      if (!job) break;
+      const settings = loadSettings();
+      fs.mkdirSync(settings.outDir, { recursive: true });
+      updateJob(job, { status: 'working', step: 'download', pct: null, message: 'Starting' });
+      try {
+        const res = await runEngine(
+          [
+            'process',
+            '--url', job.url,
+            '--out-dir', settings.outDir,
+            '--work-dir', path.join(P.work(), `job-${job.id}-${Date.now()}`),
+            '--models-dir', P.models(),
+            '--settings', JSON.stringify(settings),
+          ],
+          { onProgress: (m) => updateJob(job, { step: m.step, pct: m.pct, message: m.message }) }
+        );
+        updateJob(job, { status: 'done', file: res.file, title: res.title, message: 'Saved' });
+      } catch (err) {
+        updateJob(job, { status: job.status === 'stopped' ? 'stopped' : 'error', message: err.message });
+      }
+    }
+  } finally {
+    queueRunning = false;
+  }
+}
+
+// ------------------------------------------------------------------ IPC
+
+ipcMain.handle('state:get', () => ({
+  ready: engineReady(),
+  settings: loadSettings(),
+  version: app.getVersion(),
+  jobs,
+}));
+ipcMain.handle('setup:run', () => runSetup());
+ipcMain.handle('setup:log', () => shell.openPath(P.log()));
+ipcMain.handle('settings:save', (_e, s) => saveSettings(s));
+
+ipcMain.handle('folder:choose', async () => {
+  const r = await dialog.showOpenDialog(win, {
+    title: 'Where should finished reels be saved?',
+    defaultPath: loadSettings().outDir,
+    properties: ['openDirectory', 'createDirectory'],
+  });
+  if (r.canceled || !r.filePaths[0]) return loadSettings();
+  return saveSettings({ outDir: r.filePaths[0] });
+});
+ipcMain.handle('folder:open', () => {
+  const dir = loadSettings().outDir;
+  fs.mkdirSync(dir, { recursive: true });
+  return shell.openPath(dir);
+});
+ipcMain.handle('file:show', (_e, file) => shell.showItemInFolder(file));
+
+ipcMain.handle('jobs:add', (_e, urls) => {
+  const clean = [...new Set(urls.map((u) => u.trim()).filter((u) => /^https?:\/\//i.test(u)))];
+  for (const url of clean) {
+    const job = { id: nextId++, url, status: 'queued', message: 'Waiting' };
+    jobs.push(job);
+    send('job:update', { ...job });
+  }
+  runQueue();
+  return clean.length;
+});
+ipcMain.handle('jobs:stop', () => {
+  for (const j of jobs) if (j.status === 'queued') updateJob(j, { status: 'stopped', message: 'Stopped' });
+  const working = jobs.find((j) => j.status === 'working');
+  if (working) updateJob(working, { status: 'stopped', message: 'Stopped' });
+  if (currentChild) currentChild.kill();
+});
+ipcMain.handle('jobs:clear', () => {
+  for (let i = jobs.length - 1; i >= 0; i--) if (jobs[i].status !== 'working' && jobs[i].status !== 'queued') jobs.splice(i, 1);
+  return jobs;
+});
+
+// ------------------------------------------------------------------ window
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1100,
+    height: 780,
+    minWidth: 820,
+    minHeight: 600,
+    backgroundColor: '#14121a',
+    title: 'Reel Studio',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+}
+
+app.whenReady().then(createWindow);
+app.on('window-all-closed', () => {
+  if (currentChild) currentChild.kill();
+  app.quit();
+});

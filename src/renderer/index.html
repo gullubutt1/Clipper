@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:" />
+  <title>Reel Studio</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="mark">R</span>
+      <div>
+        <h1>Reel Studio</h1>
+        <p class="tag">Paste a link. Get an upload-ready reel.</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="version" class="muted small"></span>
+      <button id="openFolderTop" class="ghost">Open reels folder</button>
+    </div>
+  </header>
+
+  <!-- ============ FIRST-RUN SETUP ============ -->
+  <main id="setupView" class="view hidden">
+    <section class="setup-card">
+      <h2>One-time setup</h2>
+      <p class="lead">Reel Studio installs its own video engine the first time it opens. No terminal, no Python install — just wait a few minutes.</p>
+
+      <ol class="steps" id="steps">
+        <li data-id="uv"><span class="dot"></span><div><b>Package manager</b><small>Downloading uv</small></div><em></em></li>
+        <li data-id="python"><span class="dot"></span><div><b>Python</b><small>A private copy, only for Reel Studio</small></div><em></em></li>
+        <li data-id="packages"><span class="dot"></span><div><b>Engine packages</b><small>Downloader + speech recognition</small></div><em></em></li>
+        <li data-id="ffmpeg"><span class="dot"></span><div><b>FFmpeg</b><small>Video rendering</small></div><em></em></li>
+        <li data-id="model"><span class="dot"></span><div><b>Speech model</b><small>For automatic captions</small></div><em></em></li>
+      </ol>
+
+      <div class="bar"><div id="setupBar"></div></div>
+      <p id="setupStatus" class="muted small">Ready to install.</p>
+      <pre id="setupLog" class="log"></pre>
+      <p id="setupError" class="error hidden"></p>
+
+      <div class="row">
+        <button id="startSetup" class="gold big">Install engine</button>
+        <button id="openLog" class="ghost">Open setup log</button>
+      </div>
+    </section>
+  </main>
+
+  <!-- ============ MAIN APP ============ -->
+  <main id="mainView" class="view hidden">
+    <section class="left">
+      <div class="card input-card">
+        <label for="links" class="label">Reel links <span class="muted">— one per line</span></label>
+        <textarea id="links" spellcheck="false" placeholder="https://www.instagram.com/reel/...&#10;https://youtube.com/shorts/...&#10;https://www.tiktok.com/@you/video/..."></textarea>
+        <div class="row">
+          <button id="make" class="gold big">Make reels</button>
+          <button id="stop" class="ghost">Stop</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="label">Save finished reels to</div>
+        <div class="folder-row">
+          <code id="outDir"></code>
+          <button id="changeFolder" class="ghost">Change</button>
+        </div>
+      </div>
+
+      <div class="card settings">
+        <div class="label">Captions</div>
+        <div class="grid">
+          <label class="check"><input type="checkbox" data-key="captions" /> Add captions</label>
+          <label class="check"><input type="checkbox" data-key="uppercase" /> ALL CAPS</label>
+          <label>Words on screen
+            <select data-key="wordsPerLine" data-type="number">
+              <option value="1">1 (punchy)</option><option value="2">2</option>
+              <option value="3">3 (default)</option><option value="4">4</option>
+            </select>
+          </label>
+          <label>Highlight colour <input type="color" data-key="highlight" /></label>
+          <label>Font <input type="text" data-key="font" /></label>
+          <label>Spoken language
+            <select data-key="language">
+              <option value="auto">Detect automatically</option>
+              <option value="en">English</option><option value="ur">Urdu</option>
+              <option value="hi">Hindi</option><option value="pa">Punjabi</option>
+            </select>
+          </label>
+          <label>Caption accuracy
+            <select data-key="model">
+              <option value="base">Fast (base)</option>
+              <option value="small">Balanced (small)</option>
+              <option value="medium">Best (medium, slower)</option>
+            </select>
+          </label>
+          <label>Use login from
+            <select data-key="cookiesBrowser">
+              <option value="none">No login</option>
+              <option value="firefox">Firefox</option><option value="chrome">Chrome</option>
+              <option value="edge">Edge</option><option value="brave">Brave</option>
+            </select>
+          </label>
+        </div>
+        <p class="muted small">"Use login from" helps with Instagram reels that need you signed in. Firefox works most reliably.</p>
+      </div>
+    </section>
+
+    <section class="right">
+      <div class="queue-head">
+        <h2>Queue</h2>
+        <button id="clear" class="ghost small-btn">Clear finished</button>
+      </div>
+      <div id="queue" class="queue">
+        <div class="empty" id="empty">
+          <b>No reels yet.</b>
+          <span>Paste your links on the left and press <i>Make reels</i>. Finished videos land in your folder automatically.</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
