@@ -150,9 +150,13 @@ function renderJob(job) {
   el.querySelector('.msg').textContent =
     job.status === 'queued'
       ? 'Waiting…'
+      : job.status === 'review'
+      ? `${job.autoCount || 0} clips found automatically — let Claude double-check them:`
       : job.status === 'done'
       ? job.count > 1 ? `Saved ${job.count} clips ✓` : 'Saved to your folder ✓'
       : job.message || '';
+
+  renderReview(el, job);
 
   const actions = el.querySelector('.actions');
   actions.innerHTML = '';
@@ -171,3 +175,56 @@ function renderJob(job) {
 }
 
 boot();
+
+function renderReview(el, job) {
+  let box = el.querySelector('.review');
+  if (job.status !== 'review') {
+    if (box) box.remove();
+    return;
+  }
+  if (!box) {
+    box = document.createElement('div');
+    box.className = 'review';
+    box.innerHTML = `
+      <ol>
+        <li><b>Copy the prompt</b> — it has the full transcript, numbered.</li>
+        <li><b>Open Claude</b>, paste it, and send.</li>
+        <li><b>Paste Claude's reply</b> below and press Make clips.</li>
+      </ol>
+      <div class="btns">
+        <button class="gold small-btn copy">Copy prompt</button>
+        <button class="ghost small-btn open">Open Claude</button>
+      </div>
+      <textarea class="reply" spellcheck="false" placeholder='Paste Claude&#39;s reply here, e.g. {"clips": [{"from": "S12", "to": "S19", ...}]}'></textarea>
+      <div class="err hidden"></div>
+      <div class="btns">
+        <button class="gold small-btn make">Make clips</button>
+        <button class="ghost small-btn auto">Skip — use automatic picks</button>
+      </div>`;
+    el.appendChild(box);
+    const copyBtn = box.querySelector('.copy');
+    copyBtn.onclick = async () => {
+      await window.api.copyText(job.prompt || '');
+      copyBtn.textContent = 'Copied ✓';
+      setTimeout(() => (copyBtn.textContent = 'Copy prompt'), 1800);
+    };
+    box.querySelector('.open').onclick = () => window.api.openClaude();
+    box.querySelector('.make').onclick = () => {
+      const reply = box.querySelector('.reply').value;
+      const err = box.querySelector('.err');
+      if (!reply.includes('{')) {
+        err.textContent = "Paste Claude's whole reply first — it should contain the JSON with the clips.";
+        err.classList.remove('hidden');
+        return;
+      }
+      window.api.submitReview(job.id, reply);
+    };
+    box.querySelector('.auto').onclick = () => window.api.submitReview(job.id, null);
+  }
+  const autoBtn = box.querySelector('.auto');
+  autoBtn.textContent = `Skip — use automatic picks (${job.autoCount || 0})`;
+  autoBtn.disabled = !job.autoCount;
+  const err = box.querySelector('.err');
+  err.textContent = job.error || '';
+  err.classList.toggle('hidden', !job.error);
+}

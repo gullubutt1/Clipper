@@ -1,7 +1,7 @@
 {
   "name": "reel-studio",
   "productName": "Reel Studio",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "Paste a reel link, get an upload-ready captioned reel saved to your folder.",
   "author": "Sana",
   "license": "MIT",

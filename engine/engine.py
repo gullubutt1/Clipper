@@ -254,79 +254,7 @@ def transcribe(video, model_name, models_dir, language):
     return segs, info.language
 
 
-# ----------------------------------------------------------------- clip picking
-
-HOOK_WORDS = {
-    "how", "why", "what", "secret", "mistake", "mistakes", "never", "always", "stop", "best",
-    "worst", "truth", "nobody", "everyone", "you", "your", "need", "must", "biggest", "easy",
-    "free", "money", "first", "tip", "tips", "trick", "actually", "problem", "wrong", "hack",
-}
 ENDS = (".", "?", "!", "۔", "؟")
-
-
-def score_window(group):
-    start, end = group[0]["start"], group[-1]["end"]
-    dur = end - start
-    n_words = sum(len(s["words"]) or len(s["text"].split()) for s in group)
-    density = n_words / dur if dur else 0  # talking speed: dead air scores low
-    silence = sum(max(0.0, b["start"] - a["end"] - 0.8) for a, b in zip(group, group[1:]))
-    first = group[0]["text"].lower()
-    first_words = re.findall(r"\w+", first)[:12]
-    hook = 0.0
-    if "?" in first or "؟" in first:
-        hook += 0.6
-    hook += min(0.9, 0.3 * sum(1 for w in first_words if w in HOOK_WORDS))
-    if re.search(r"\d", first):
-        hook += 0.3
-    if first_words and first_words[0] in {"and", "but", "so", "because", "or", "then", "also"}:
-        hook -= 0.6  # starts mid-thought
-    ending = 0.5 if group[-1]["text"].endswith(ENDS) else 0.0
-    return density + hook + ending - 0.4 * silence
-
-
-def select_clips(segs, count, min_len, max_len, total):
-    """Pick the best non-overlapping windows that start and end on sentence boundaries."""
-    segs = [s for s in segs if s["end"] > s["start"]]
-    candidates = []
-    for i in range(len(segs)):
-        start = segs[i]["start"]
-        for j in range(i, len(segs)):
-            dur = segs[j]["end"] - start
-            if dur > max_len:
-                break
-            if dur >= min_len:
-                group = segs[i:j + 1]
-                candidates.append((score_window(group), start, segs[j]["end"], i, j))
-    if not candidates:
-        # No usable speech: fall back to even chunks across the video.
-        length = max_len
-        out, t = [], 0.0
-        while t + min_len <= total and len(out) < count:
-            out.append({"start": t, "end": min(total, t + length), "text": ""})
-            t += length
-        return out
-    def greedy(key):
-        picked = []
-        for score, s, e, i, j in sorted(candidates, key=key, reverse=True):
-            if all(e <= c["start"] or s >= c["end"] for c in picked):
-                picked.append({"start": s, "end": e, "score": score,
-                               "text": " ".join(x["text"] for x in segs[i:j + 1])})
-                if len(picked) >= count:
-                    break
-        return picked
-
-    chosen = greedy(lambda c: c[0])
-    if len(chosen) < count:
-        # Not enough room: favour shorter windows so more clips fit.
-        tighter = greedy(lambda c: c[0] - 2.0 * (c[2] - c[1] - min_len) / max(1, max_len - min_len))
-        if len(tighter) > len(chosen):
-            chosen = tighter
-    chosen.sort(key=lambda c: c["start"])
-    # tiny padding so words aren't clipped at the edges
-    for c in chosen:
-        c["start"] = max(0.0, c["start"] - 0.15)
-        c["end"] = min(total or c["end"] + 0.3, c["end"] + 0.3)
-    return chosen
 
 
 # ----------------------------------------------------------------- rendering
@@ -407,21 +335,17 @@ def cmd_selfcheck(args):
     progress("ffmpeg", 100, "FFmpeg ready")
     progress("model", None, f"Downloading speech model '{args.model}' (first time only)")
     load_model(args.model, args.models_dir)
-    progress("model", 100, "Speech model ready")
+    progress("model", None, "Downloading meaning model (helps clips make sense)")
+    import clips as cl
+    cl.embed_sentences([{"text": "Hello there."}], os.path.join(args.models_dir, "meaning"))
+    progress("model", 100, "Models ready")
     emit("done", message="Engine ready")
 
 
 CLIP_LENGTHS = {"short": (15, 30), "medium": (30, 60), "long": (45, 90)}
 
 
-def cmd_process(args):
-    settings = json.loads(args.settings or "{}")
-    os.makedirs(args.work_dir, exist_ok=True)
-    os.makedirs(args.out_dir, exist_ok=True)
-
-    progress("download", None, "Preparing")
-    ffmpeg = get_ffmpeg()
-
+def download_step(args, settings, ffmpeg):
     try:
         src, title = download(args.url, args.work_dir, ffmpeg, settings.get("cookiesBrowser", "none"))
     except Exception as e:
@@ -431,6 +355,16 @@ def cmd_process(args):
                     "'Use login from' to the browser where you're signed in (Firefox works best).")
         raise RuntimeError(msg)
     progress("download", 100, "Downloaded")
+    return src, title
+
+
+def analyze(args, settings):
+    """Download + transcribe + plan. Saves everything to the work folder for the render step."""
+    import clips as cl
+    os.makedirs(args.work_dir, exist_ok=True)
+    progress("download", None, "Preparing")
+    ffmpeg = get_ffmpeg()
+    src, title = download_step(args, settings, ffmpeg)
 
     media = probe(ffmpeg, src)
     total = media[0]
@@ -443,14 +377,40 @@ def cmd_process(args):
     if want_captions or clip_mode:
         segs, lang = transcribe(src, settings.get("model", "small"), args.models_dir,
                                 settings.get("language", "auto"))
-    all_words = [w for s in segs for w in s["words"]]
-    progress("transcribe", 100, f"Heard {len(all_words)} words")
+    sentences = cl.build_sentences(segs) if segs else []
+    progress("transcribe", 100, f"Heard {len(sentences)} sentences")
+
+    state = {"url": args.url, "src": src, "title": title, "lang": lang, "media": list(media),
+             "clip_mode": clip_mode, "count": count, "min_len": min_len, "max_len": max_len,
+             "segs": segs, "sentences": sentences, "auto": [], "prompt": ""}
+    if clip_mode:
+        progress("render", None, "Finding where each story starts and ends")
+        vectors = cl.embed_sentences(sentences, os.path.join(args.models_dir, "meaning"))
+        auto, _ = cl.pick_clips(sentences, count, min_len, max_len, total, vectors)
+        state["auto"] = auto
+        state["vectors_used"] = bool(vectors)
+        state["prompt"] = cl.claude_prompt(sentences, count, min_len, max_len, title)
+    with open(os.path.join(args.work_dir, "plan.json"), "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False)
+    return state
+
+
+def render_step(args, settings, state, claude_reply=None):
+    import clips as cl
+    ffmpeg = get_ffmpeg()
+    src, title, lang = state["src"], state["title"], state["lang"]
+    media = tuple(state["media"])
+    total = media[0]
+    want_captions = settings.get("captions", True)
+    sentences = state["sentences"]
+    all_words = [w for s in state["segs"] for w in s["words"]]
 
     cap_settings = dict(settings)
     cap_settings["font"] = font_for_language(lang, settings.get("font") or "Arial Black")
     date = dt.date.today().isoformat()
+    os.makedirs(args.out_dir, exist_ok=True)
 
-    if not clip_mode:
+    if not state["clip_mode"]:
         out_path = unique_path(args.out_dir, f"{date}_{safe_name(title)}", ".mp4")
         ass = None
         if want_captions and all_words:
@@ -459,42 +419,95 @@ def cmd_process(args):
                 f.write(build_ass(all_words, cap_settings))
         for frac in render(ffmpeg, src, args.work_dir, out_path, media, ass):
             progress("render", frac * 100, "Rendering MP4")
-        if segs:
+        if sentences:
             with open(os.path.splitext(out_path)[0] + ".txt", "w", encoding="utf-8") as f:
-                f.write(f"Source: {args.url}\nTitle: {title}\nLanguage: {lang}\n\nTranscript:\n"
-                        + "\n".join(s["text"] for s in segs) + "\n")
-        files, folder = [out_path], args.out_dir
-    else:
-        progress("render", 0, "Choosing the best moments")
-        clips = select_clips(segs, count, min_len, max_len, total)
-        if not clips:
-            raise RuntimeError("Couldn't find any moments to cut — the video may be too short or silent.")
-        folder = unique_path(args.out_dir, f"{date}_{safe_name(title)}", "")
-        os.makedirs(folder, exist_ok=True)
-        files, notes = [], [f"Source: {args.url}", f"Title: {title}", f"Language: {lang}", ""]
-        for n, clip in enumerate(clips, 1):
-            s, e = clip["start"], clip["end"]
-            ass = None
-            if want_captions:
-                words = [dict(w, start=w["start"] - s, end=w["end"] - s)
-                         for w in all_words if w["start"] >= s - 0.05 and w["end"] <= e + 0.05]
-                if words:
-                    ass = f"clip{n:02d}.ass"
-                    with open(os.path.join(args.work_dir, ass), "w", encoding="utf-8") as f:
-                        f.write(build_ass(words, cap_settings))
-            out_path = os.path.join(folder, f"clip_{n:02d}.mp4")
-            label = f"Rendering clip {n} of {len(clips)}"
-            for frac in render(ffmpeg, src, args.work_dir, out_path, media, ass, start=s, length=e - s):
-                progress("render", ((n - 1) + frac) / len(clips) * 100, label)
-            files.append(out_path)
-            notes.append(f"clip_{n:02d}.mp4  ({fmt_time(s)}–{fmt_time(e)}, {round(e - s)}s)\n{clip['text']}\n")
-        with open(os.path.join(folder, "clips.txt"), "w", encoding="utf-8") as f:
-            f.write("\n".join(notes))
-    progress("render", 100, "Rendered")
+                f.write(f"Source: {state['url']}\nTitle: {title}\nLanguage: {lang}\n\nTranscript:\n"
+                        + "\n".join(s["text"] for s in sentences) + "\n")
+        return [out_path], args.out_dir, "single"
 
+    if claude_reply:
+        breaks = cl.find_topic_breaks(sentences)
+        picks = cl.parse_claude_reply(claude_reply, sentences, total)
+        clips = cl.finalize(picks, sentences, breaks, total)
+        picked_by = "Claude"
+    else:
+        clips = state["auto"]
+        picked_by = "Reel Studio (automatic)"
+    if not clips:
+        raise RuntimeError("Couldn't find any clips that make sense on their own. Try a different clip "
+                           "length, or use 'Check with Claude'.")
+
+    folder = unique_path(args.out_dir, f"{date}_{safe_name(title)}", "")
+    os.makedirs(folder, exist_ok=True)
+    files = []
+    notes = [f"Source: {state['url']}", f"Title: {title}", f"Language: {lang}",
+             f"Clips picked by: {picked_by}", ""]
+    if len(clips) < state["count"] and not claude_reply:
+        notes.insert(4, f"Asked for {state['count']} clips; only {len(clips)} made complete sense on their own.")
+    for n, clip in enumerate(clips, 1):
+        s, e = clip["start"], clip["end"]
+        ass = None
+        if want_captions:
+            words = [dict(w, start=w["start"] - s, end=w["end"] - s)
+                     for w in all_words if w["start"] >= s - 0.05 and w["end"] <= e + 0.05]
+            if words:
+                ass = f"clip{n:02d}.ass"
+                with open(os.path.join(args.work_dir, ass), "w", encoding="utf-8") as f:
+                    f.write(build_ass(words, cap_settings))
+        out_path = os.path.join(folder, f"clip_{n:02d}.mp4")
+        label = f"Rendering clip {n} of {len(clips)}"
+        for frac in render(ffmpeg, src, args.work_dir, out_path, media, ass, start=s, length=e - s):
+            progress("render", ((n - 1) + frac) / len(clips) * 100, label)
+        files.append(out_path)
+        head = f"clip_{n:02d}.mp4  ({fmt_time(s)}–{fmt_time(e)}, {round(e - s)}s)"
+        if clip.get("title"):
+            head += f"\nTitle idea: {clip['title']}"
+        if clip.get("hook"):
+            head += f"\nHook: {clip['hook']}"
+        if clip.get("issues"):
+            head += "\n⚠ Check: " + ", ".join(clip["issues"])
+        notes.append(f"{head}\n{clip['text']}\n")
+    with open(os.path.join(folder, "clips.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(notes))
+    return files, folder, "clips"
+
+
+def finish(args, settings, files, folder):
+    progress("render", 100, "Rendered")
     if not settings.get("keepWorkFiles"):
         shutil.rmtree(args.work_dir, ignore_errors=True)
-    emit("done", file=files[0], files=files, folder=folder, count=len(files), title=title)
+    emit("done", file=files[0], files=files, folder=folder, count=len(files),
+         title=os.path.basename(folder) if len(files) > 1 else os.path.splitext(os.path.basename(files[0]))[0])
+
+
+def cmd_process(args):
+    """One go: used for automatic picking."""
+    settings = json.loads(args.settings or "{}")
+    state = analyze(args, settings)
+    if state["clip_mode"] and settings.get("picker") == "claude":
+        emit("done", review=True, workDir=args.work_dir, prompt=state["prompt"],
+             autoCount=len(state["auto"]), title=state["title"],
+             sentences=len(state["sentences"]))
+        return
+    files, folder, _ = render_step(args, settings, state)
+    finish(args, settings, files, folder)
+
+
+def cmd_render(args):
+    """Second half after the Claude review: render from the saved plan."""
+    settings = json.loads(args.settings or "{}")
+    with open(os.path.join(args.work_dir, "plan.json"), encoding="utf-8") as f:
+        state = json.load(f)
+    reply = None
+    if args.reply_file:
+        with open(args.reply_file, encoding="utf-8") as f:
+            reply = f.read()
+    try:
+        files, folder, _ = render_step(args, settings, state, claude_reply=reply)
+    except ValueError as e:  # bad paste: keep the work folder so they can try again
+        emit("error", message=str(e), retry=True)
+        sys.exit(2)
+    finish(args, settings, files, folder)
 
 
 def main():
@@ -512,6 +525,13 @@ def main():
     p.add_argument("--models-dir", required=True)
     p.add_argument("--settings", default="{}")
 
+    r = sub.add_parser("render")
+    r.add_argument("--out-dir", required=True)
+    r.add_argument("--work-dir", required=True)
+    r.add_argument("--models-dir", required=True)
+    r.add_argument("--settings", default="{}")
+    r.add_argument("--reply-file", default="")
+
     b = sub.add_parser("captions-test")  # developer helper: words JSON -> ASS file
     b.add_argument("--words", required=True)
     b.add_argument("--out", required=True)
@@ -523,6 +543,8 @@ def main():
             cmd_selfcheck(args)
         elif args.command == "process":
             cmd_process(args)
+        elif args.command == "render":
+            cmd_render(args)
         elif args.command == "captions-test":
             with open(args.words, encoding="utf-8") as f:
                 words = json.load(f)

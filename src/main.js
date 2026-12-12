@@ -2,14 +2,14 @@
 // On first launch it installs its own Python engine (uv -> Python 3.11 -> packages
 // -> FFmpeg -> speech model), so users never open a terminal.
 
-const { app, BrowserWindow, ipcMain, dialog, shell, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, net, clipboard } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
 
-const ENGINE_VERSION = 1; // bump when the package list changes, to re-run setup
+const ENGINE_VERSION = 2; // bump when the package list changes, to re-run setup
 const PYTHON_VERSION = '3.11';
-const PACKAGES = ['yt-dlp', 'faster-whisper', 'static-ffmpeg'];
+const PACKAGES = ['yt-dlp', 'faster-whisper', 'static-ffmpeg', 'fastembed'];
 
 let win = null;
 
@@ -52,6 +52,7 @@ function defaultSettings() {
     longVideos: 'clips',
     clipsPerVideo: 10,
     clipLength: 'medium',
+    picker: 'auto',
   };
 }
 
@@ -247,6 +248,7 @@ function runEngine(args, { onProgress, onLog } = {}) {
     currentChild = child;
     let result = null;
     let error = null;
+    let retry = false;
     let stdoutBuf = '';
     const tail = [];
 
@@ -265,7 +267,10 @@ function runEngine(args, { onProgress, onLog } = {}) {
         }
         if (msg.type === 'progress') onProgress && onProgress(msg);
         else if (msg.type === 'done') result = msg;
-        else if (msg.type === 'error') error = msg.message;
+        else if (msg.type === 'error') {
+          error = msg.message;
+          retry = !!msg.retry;
+        }
       }
     });
     child.stderr.on('data', (buf) => {
@@ -282,7 +287,11 @@ function runEngine(args, { onProgress, onLog } = {}) {
     child.on('close', (code) => {
       currentChild = null;
       if (result && code === 0) resolve(result);
-      else reject(new Error(error || (code === null ? 'Stopped.' : tail.join('\n') || `Engine exited (${code})`)));
+      else {
+        const err = new Error(error || (code === null ? 'Stopped.' : tail.join('\n') || `Engine exited (${code})`));
+        err.retry = retry;
+        reject(err);
+      }
     });
   });
 }
@@ -307,25 +316,42 @@ async function runQueue() {
       if (!job) break;
       const settings = loadSettings();
       fs.mkdirSync(settings.outDir, { recursive: true });
-      updateJob(job, { status: 'working', step: 'download', pct: null, message: 'Starting' });
+      const rendering = job.phase === 'render';
+      if (!job.workDir) job.workDir = path.join(P.work(), `job-${job.id}-${Date.now()}`);
+      updateJob(job, {
+        status: 'working', step: rendering ? 'render' : 'download', pct: null,
+        message: rendering ? 'Preparing clips' : 'Starting', error: null,
+      });
+      const common = [
+        '--out-dir', settings.outDir,
+        '--work-dir', job.workDir,
+        '--models-dir', P.models(),
+        '--settings', JSON.stringify(settings),
+      ];
+      const args = rendering
+        ? ['render', ...common, '--reply-file', job.replyFile || '']
+        : ['process', '--url', job.url, ...common];
       try {
-        const res = await runEngine(
-          [
-            'process',
-            '--url', job.url,
-            '--out-dir', settings.outDir,
-            '--work-dir', path.join(P.work(), `job-${job.id}-${Date.now()}`),
-            '--models-dir', P.models(),
-            '--settings', JSON.stringify(settings),
-          ],
-          { onProgress: (m) => updateJob(job, { step: m.step, pct: m.pct, message: m.message }) }
-        );
-        updateJob(job, {
-          status: 'done', file: res.file, folder: res.folder, count: res.count || 1,
-          title: res.title, message: 'Saved',
+        const res = await runEngine(args, {
+          onProgress: (m) => updateJob(job, { step: m.step, pct: m.pct, message: m.message }),
         });
+        if (res.review) {
+          updateJob(job, {
+            status: 'review', title: res.title, prompt: res.prompt, autoCount: res.autoCount,
+            message: 'Ready for Claude to check',
+          });
+        } else {
+          updateJob(job, {
+            status: 'done', file: res.file, folder: res.folder, count: res.count || 1,
+            title: res.title, message: 'Saved', prompt: null,
+          });
+        }
       } catch (err) {
-        updateJob(job, { status: job.status === 'stopped' ? 'stopped' : 'error', message: err.message });
+        if (err.retry) {
+          updateJob(job, { status: 'review', phase: null, error: err.message, message: 'Ready for Claude to check' });
+        } else {
+          updateJob(job, { status: job.status === 'stopped' ? 'stopped' : 'error', message: err.message });
+        }
       }
     }
   } finally {
@@ -372,6 +398,21 @@ ipcMain.handle('jobs:add', (_e, urls) => {
   runQueue();
   return clean.length;
 });
+ipcMain.handle('jobs:review', (_e, id, reply) => {
+  const job = jobs.find((j) => j.id === id);
+  if (!job || job.status !== 'review') return false;
+  job.replyFile = '';
+  if (reply && reply.trim()) {
+    job.replyFile = path.join(job.workDir, 'claude-reply.txt');
+    fs.writeFileSync(job.replyFile, reply, 'utf8');
+  }
+  updateJob(job, { status: 'queued', phase: 'render', message: 'Waiting', error: null });
+  runQueue();
+  return true;
+});
+ipcMain.handle('clipboard:write', (_e, text) => clipboard.writeText(text));
+ipcMain.handle('claude:open', () => shell.openExternal('https://claude.ai/new'));
+
 ipcMain.handle('jobs:stop', () => {
   for (const j of jobs) if (j.status === 'queued') updateJob(j, { status: 'stopped', message: 'Stopped' });
   const working = jobs.find((j) => j.status === 'working');
@@ -379,7 +420,7 @@ ipcMain.handle('jobs:stop', () => {
   if (currentChild) currentChild.kill();
 });
 ipcMain.handle('jobs:clear', () => {
-  for (let i = jobs.length - 1; i >= 0; i--) if (jobs[i].status !== 'working' && jobs[i].status !== 'queued') jobs.splice(i, 1);
+  for (let i = jobs.length - 1; i >= 0; i--) if (!['working', 'queued', 'review'].includes(jobs[i].status)) jobs.splice(i, 1);
   return jobs;
 });
 

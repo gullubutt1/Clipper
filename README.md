@@ -12,7 +12,14 @@ For each link (Instagram, YouTube Shorts, TikTok, Facebook):
 4. Renders a 1080×1920 H.264 MP4 (landscape videos get a blurred background fill)
 5. Saves it to your reels folder, plus a `.txt` with the transcript
 
-**Long videos are cut into clips.** If a video is longer than your clip length, Reel Studio listens to the whole thing and picks the strongest moments (default: 10 clips of 30–60 seconds). Each clip starts and ends on a full sentence, favouring lines that open with a hook (a question, a number, "why", "mistake", "secret" and so on) and skipping dead air. The clips go into their own folder, `clip_01.mp4 … clip_10.mp4`, with a `clips.txt` listing where each one came from and what's said in it.
+**Long videos are cut into clips that make sense on their own.** Reel Studio splits the transcript into real sentences, works out where each story or topic starts and ends (using pauses and a small local AI model that understands meaning), and only keeps clips that:
+- start where a story starts, not on "and…", "so…", "this means…" or an unexplained "he/she/it"
+- end on a finished sentence, never mid-thought
+- never mix two different stories
+
+A clip that covers a whole story from start to payoff scores highest. If fewer clips than you asked for pass these checks, you get fewer clips rather than broken ones, and `clips.txt` tells you so.
+
+**Check with Claude (free).** Set *Who picks the clips* to *Check with Claude*. After transcribing, the job shows a review card: copy the prompt (it has the numbered transcript), paste it into Claude, then paste Claude's reply back and press **Make clips**. Claude picks the moments and writes a title idea and on-screen hook for each one, which go into `clips.txt`. You can also skip and use the automatic picks.
 
 Everything runs locally and is free: no API keys and no accounts.
 
@@ -36,6 +43,7 @@ The app installs its own engine the first time it opens (Python, the downloader,
 |---|---|
 | When a video is long | Cut into short clips (default) or keep it as one video |
 | Clips per video | How many clips to cut from each long video (1–30) |
+| Who picks the clips | Automatic, or Check with Claude (copy-paste, free) |
 | Clip length | 15–30s, 30–60s (default) or 45–90s |
 | Words on screen | 1 = punchy single words, 3 = default |
 | Highlight colour | Colour of the word being spoken |
