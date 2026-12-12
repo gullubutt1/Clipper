@@ -49,6 +49,9 @@ function defaultSettings() {
     highlight: '#FFE14D',
     font: 'Arial Black',
     cookiesBrowser: 'none',
+    longVideos: 'clips',
+    clipsPerVideo: 10,
+    clipLength: 'medium',
   };
 }
 
@@ -317,7 +320,10 @@ async function runQueue() {
           ],
           { onProgress: (m) => updateJob(job, { step: m.step, pct: m.pct, message: m.message }) }
         );
-        updateJob(job, { status: 'done', file: res.file, title: res.title, message: 'Saved' });
+        updateJob(job, {
+          status: 'done', file: res.file, folder: res.folder, count: res.count || 1,
+          title: res.title, message: 'Saved',
+        });
       } catch (err) {
         updateJob(job, { status: job.status === 'stopped' ? 'stopped' : 'error', message: err.message });
       }
@@ -354,6 +360,7 @@ ipcMain.handle('folder:open', () => {
   return shell.openPath(dir);
 });
 ipcMain.handle('file:show', (_e, file) => shell.showItemInFolder(file));
+ipcMain.handle('path:open', (_e, p) => shell.openPath(p));
 
 ipcMain.handle('jobs:add', (_e, urls) => {
   const clean = [...new Set(urls.map((u) => u.trim()).filter((u) => /^https?:\/\//i.test(u)))];

@@ -148,15 +148,24 @@ function renderJob(job) {
   fill.style.width = indeterminate ? '' : (job.pct || 0) + '%';
 
   el.querySelector('.msg').textContent =
-    job.status === 'queued' ? 'Waiting…' : job.status === 'done' ? 'Saved to your folder ✓' : job.message || '';
+    job.status === 'queued'
+      ? 'Waiting…'
+      : job.status === 'done'
+      ? job.count > 1 ? `Saved ${job.count} clips ✓` : 'Saved to your folder ✓'
+      : job.message || '';
 
   const actions = el.querySelector('.actions');
   actions.innerHTML = '';
   if (job.status === 'done' && job.file) {
     const b = document.createElement('button');
     b.className = 'ghost small-btn';
-    b.textContent = 'Show file';
-    b.onclick = () => window.api.showFile(job.file);
+    if (job.count > 1 && job.folder) {
+      b.textContent = 'Open clips folder';
+      b.onclick = () => window.api.openPath(job.folder);
+    } else {
+      b.textContent = 'Show file';
+      b.onclick = () => window.api.showFile(job.file);
+    }
     actions.appendChild(b);
   }
 }

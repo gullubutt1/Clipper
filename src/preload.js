@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('api', {
   chooseFolder: () => ipcRenderer.invoke('folder:choose'),
   openFolder: () => ipcRenderer.invoke('folder:open'),
   showFile: (f) => ipcRenderer.invoke('file:show', f),
+  openPath: (p) => ipcRenderer.invoke('path:open', p),
   addJobs: (urls) => ipcRenderer.invoke('jobs:add', urls),
   stopJobs: () => ipcRenderer.invoke('jobs:stop'),
   clearJobs: () => ipcRenderer.invoke('jobs:clear'),

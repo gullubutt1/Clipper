@@ -12,6 +12,8 @@ For each link (Instagram, YouTube Shorts, TikTok, Facebook):
 4. Renders a 1080×1920 H.264 MP4 (landscape videos get a blurred background fill)
 5. Saves it to your reels folder, plus a `.txt` with the transcript
 
+**Long videos are cut into clips.** If a video is longer than your clip length, Reel Studio listens to the whole thing and picks the strongest moments (default: 10 clips of 30–60 seconds). Each clip starts and ends on a full sentence, favouring lines that open with a hook (a question, a number, "why", "mistake", "secret" and so on) and skipping dead air. The clips go into their own folder, `clip_01.mp4 … clip_10.mp4`, with a `clips.txt` listing where each one came from and what's said in it.
+
 Everything runs locally and is free: no API keys and no accounts.
 
 ## First launch
@@ -32,6 +34,9 @@ The app installs its own engine the first time it opens (Python, the downloader,
 
 | Setting | What it does |
 |---|---|
+| When a video is long | Cut into short clips (default) or keep it as one video |
+| Clips per video | How many clips to cut from each long video (1–30) |
+| Clip length | 15–30s, 30–60s (default) or 45–90s |
 | Words on screen | 1 = punchy single words, 3 = default |
 | Highlight colour | Colour of the word being spoken |
 | Spoken language | Auto-detect, or force English, Urdu, Hindi or Punjabi. Urdu and Hindi switch to a font that has those letters |

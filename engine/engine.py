@@ -245,20 +245,96 @@ def transcribe(video, model_name, models_dir, language):
     lang = None if language in (None, "", "auto") else language
     segments, info = model.transcribe(video, word_timestamps=True, language=lang, vad_filter=True)
     total = info.duration or 0
-    words, text_lines = [], []
+    segs = []
     for seg in segments:
-        text_lines.append(seg.text.strip())
-        for w in (seg.words or []):
-            words.append({"start": float(w.start), "end": float(w.end), "text": w.word})
+        words = [{"start": float(w.start), "end": float(w.end), "text": w.word} for w in (seg.words or [])]
+        segs.append({"start": float(seg.start), "end": float(seg.end), "text": seg.text.strip(), "words": words})
         if total:
-            progress("transcribe", seg.end / total * 100, "Writing captions")
-    return words, "\n".join(text_lines), info.language
+            progress("transcribe", seg.end / total * 100, "Listening to the video")
+    return segs, info.language
 
 
-def render(ffmpeg, src, work_dir, out_path, has_captions):
-    duration, w, h, has_audio = probe(ffmpeg, src)
+# ----------------------------------------------------------------- clip picking
+
+HOOK_WORDS = {
+    "how", "why", "what", "secret", "mistake", "mistakes", "never", "always", "stop", "best",
+    "worst", "truth", "nobody", "everyone", "you", "your", "need", "must", "biggest", "easy",
+    "free", "money", "first", "tip", "tips", "trick", "actually", "problem", "wrong", "hack",
+}
+ENDS = (".", "?", "!", "۔", "؟")
+
+
+def score_window(group):
+    start, end = group[0]["start"], group[-1]["end"]
+    dur = end - start
+    n_words = sum(len(s["words"]) or len(s["text"].split()) for s in group)
+    density = n_words / dur if dur else 0  # talking speed: dead air scores low
+    silence = sum(max(0.0, b["start"] - a["end"] - 0.8) for a, b in zip(group, group[1:]))
+    first = group[0]["text"].lower()
+    first_words = re.findall(r"\w+", first)[:12]
+    hook = 0.0
+    if "?" in first or "؟" in first:
+        hook += 0.6
+    hook += min(0.9, 0.3 * sum(1 for w in first_words if w in HOOK_WORDS))
+    if re.search(r"\d", first):
+        hook += 0.3
+    if first_words and first_words[0] in {"and", "but", "so", "because", "or", "then", "also"}:
+        hook -= 0.6  # starts mid-thought
+    ending = 0.5 if group[-1]["text"].endswith(ENDS) else 0.0
+    return density + hook + ending - 0.4 * silence
+
+
+def select_clips(segs, count, min_len, max_len, total):
+    """Pick the best non-overlapping windows that start and end on sentence boundaries."""
+    segs = [s for s in segs if s["end"] > s["start"]]
+    candidates = []
+    for i in range(len(segs)):
+        start = segs[i]["start"]
+        for j in range(i, len(segs)):
+            dur = segs[j]["end"] - start
+            if dur > max_len:
+                break
+            if dur >= min_len:
+                group = segs[i:j + 1]
+                candidates.append((score_window(group), start, segs[j]["end"], i, j))
+    if not candidates:
+        # No usable speech: fall back to even chunks across the video.
+        length = max_len
+        out, t = [], 0.0
+        while t + min_len <= total and len(out) < count:
+            out.append({"start": t, "end": min(total, t + length), "text": ""})
+            t += length
+        return out
+    def greedy(key):
+        picked = []
+        for score, s, e, i, j in sorted(candidates, key=key, reverse=True):
+            if all(e <= c["start"] or s >= c["end"] for c in picked):
+                picked.append({"start": s, "end": e, "score": score,
+                               "text": " ".join(x["text"] for x in segs[i:j + 1])})
+                if len(picked) >= count:
+                    break
+        return picked
+
+    chosen = greedy(lambda c: c[0])
+    if len(chosen) < count:
+        # Not enough room: favour shorter windows so more clips fit.
+        tighter = greedy(lambda c: c[0] - 2.0 * (c[2] - c[1] - min_len) / max(1, max_len - min_len))
+        if len(tighter) > len(chosen):
+            chosen = tighter
+    chosen.sort(key=lambda c: c["start"])
+    # tiny padding so words aren't clipped at the edges
+    for c in chosen:
+        c["start"] = max(0.0, c["start"] - 0.15)
+        c["end"] = min(total or c["end"] + 0.3, c["end"] + 0.3)
+    return chosen
+
+
+# ----------------------------------------------------------------- rendering
+
+def render(ffmpeg, src, work_dir, out_path, media, ass_name=None, start=None, length=None, label="Rendering"):
+    duration, w, h, has_audio = media
     vertical = (w and h and w / h <= 0.65)
-    subs = ",subtitles=captions.ass" if has_captions else ""
+    subs = f",subtitles={ass_name}" if ass_name else ""
 
     if vertical or not (w and h):
         graph = (f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,"
@@ -271,14 +347,19 @@ def render(ffmpeg, src, work_dir, out_path, has_captions):
                  f"[b]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];"
                  f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1{subs}[v]")
 
-    cmd = [ffmpeg, "-hide_banner", "-y", "-i", os.path.abspath(src),
-           "-filter_complex", graph, "-map", "[v]"]
+    cmd = [ffmpeg, "-hide_banner", "-y"]
+    if start is not None:
+        cmd += ["-ss", f"{start:.3f}"]  # before -i: fast seek, timestamps restart at 0
+    if length is not None:
+        cmd += ["-t", f"{length:.3f}"]
+    cmd += ["-i", os.path.abspath(src), "-filter_complex", graph, "-map", "[v]"]
     if has_audio:
         cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
     cmd += ["-r", str(FPS), "-c:v", "libx264", "-preset", "medium", "-crf", "19",
             "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             "-progress", "pipe:1", "-nostats", os.path.abspath(out_path)]
 
+    span = length or duration
     err_path = os.path.join(work_dir, "ffmpeg_errors.txt")
     with open(err_path, "w", encoding="utf-8", errors="replace") as err:
         # cwd=work_dir so the captions file can be named without a full path
@@ -287,8 +368,8 @@ def render(ffmpeg, src, work_dir, out_path, has_captions):
                              text=True, encoding="utf-8", errors="replace")
         for line in p.stdout:
             m = re.match(r"out_time_(?:us|ms)=(\d+)", line.strip())
-            if m and duration:
-                progress("render", int(m.group(1)) / 1e6 / duration * 100, "Rendering MP4")
+            if m and span:
+                yield int(m.group(1)) / 1e6 / span
         code = p.wait()
     if code != 0:
         with open(err_path, encoding="utf-8", errors="replace") as f:
@@ -311,6 +392,11 @@ def unique_path(folder, base, ext):
     return path
 
 
+def fmt_time(t):
+    m, s = divmod(int(t), 60)
+    return f"{m}:{s:02d}"
+
+
 # ----------------------------------------------------------------- commands
 
 def cmd_selfcheck(args):
@@ -323,6 +409,9 @@ def cmd_selfcheck(args):
     load_model(args.model, args.models_dir)
     progress("model", 100, "Speech model ready")
     emit("done", message="Engine ready")
+
+
+CLIP_LENGTHS = {"short": (15, 30), "medium": (30, 60), "long": (45, 90)}
 
 
 def cmd_process(args):
@@ -343,28 +432,69 @@ def cmd_process(args):
         raise RuntimeError(msg)
     progress("download", 100, "Downloaded")
 
-    words, transcript, lang = [], "", None
-    if settings.get("captions", True):
-        words, transcript, lang = transcribe(src, settings.get("model", "small"), args.models_dir,
-                                             settings.get("language", "auto"))
-        cap_settings = dict(settings)
-        cap_settings["font"] = font_for_language(lang, settings.get("font") or "Arial Black")
-        with open(os.path.join(args.work_dir, "captions.ass"), "w", encoding="utf-8") as f:
-            f.write(build_ass(words, cap_settings))
-    progress("transcribe", 100, f"Captions ready ({len(words)} words)")
+    media = probe(ffmpeg, src)
+    total = media[0]
+    count = max(1, min(30, int(settings.get("clipsPerVideo", 10))))
+    min_len, max_len = CLIP_LENGTHS.get(settings.get("clipLength", "medium"), (30, 60))
+    clip_mode = settings.get("longVideos", "clips") == "clips" and total > max_len * 1.5
+    want_captions = settings.get("captions", True)
 
-    base = f"{dt.date.today().isoformat()}_{safe_name(title)}"
-    out_path = unique_path(args.out_dir, base, ".mp4")
-    render(ffmpeg, src, args.work_dir, out_path, has_captions=bool(words))
+    segs, lang = [], None
+    if want_captions or clip_mode:
+        segs, lang = transcribe(src, settings.get("model", "small"), args.models_dir,
+                                settings.get("language", "auto"))
+    all_words = [w for s in segs for w in s["words"]]
+    progress("transcribe", 100, f"Heard {len(all_words)} words")
+
+    cap_settings = dict(settings)
+    cap_settings["font"] = font_for_language(lang, settings.get("font") or "Arial Black")
+    date = dt.date.today().isoformat()
+
+    if not clip_mode:
+        out_path = unique_path(args.out_dir, f"{date}_{safe_name(title)}", ".mp4")
+        ass = None
+        if want_captions and all_words:
+            ass = "captions.ass"
+            with open(os.path.join(args.work_dir, ass), "w", encoding="utf-8") as f:
+                f.write(build_ass(all_words, cap_settings))
+        for frac in render(ffmpeg, src, args.work_dir, out_path, media, ass):
+            progress("render", frac * 100, "Rendering MP4")
+        if segs:
+            with open(os.path.splitext(out_path)[0] + ".txt", "w", encoding="utf-8") as f:
+                f.write(f"Source: {args.url}\nTitle: {title}\nLanguage: {lang}\n\nTranscript:\n"
+                        + "\n".join(s["text"] for s in segs) + "\n")
+        files, folder = [out_path], args.out_dir
+    else:
+        progress("render", 0, "Choosing the best moments")
+        clips = select_clips(segs, count, min_len, max_len, total)
+        if not clips:
+            raise RuntimeError("Couldn't find any moments to cut — the video may be too short or silent.")
+        folder = unique_path(args.out_dir, f"{date}_{safe_name(title)}", "")
+        os.makedirs(folder, exist_ok=True)
+        files, notes = [], [f"Source: {args.url}", f"Title: {title}", f"Language: {lang}", ""]
+        for n, clip in enumerate(clips, 1):
+            s, e = clip["start"], clip["end"]
+            ass = None
+            if want_captions:
+                words = [dict(w, start=w["start"] - s, end=w["end"] - s)
+                         for w in all_words if w["start"] >= s - 0.05 and w["end"] <= e + 0.05]
+                if words:
+                    ass = f"clip{n:02d}.ass"
+                    with open(os.path.join(args.work_dir, ass), "w", encoding="utf-8") as f:
+                        f.write(build_ass(words, cap_settings))
+            out_path = os.path.join(folder, f"clip_{n:02d}.mp4")
+            label = f"Rendering clip {n} of {len(clips)}"
+            for frac in render(ffmpeg, src, args.work_dir, out_path, media, ass, start=s, length=e - s):
+                progress("render", ((n - 1) + frac) / len(clips) * 100, label)
+            files.append(out_path)
+            notes.append(f"clip_{n:02d}.mp4  ({fmt_time(s)}–{fmt_time(e)}, {round(e - s)}s)\n{clip['text']}\n")
+        with open(os.path.join(folder, "clips.txt"), "w", encoding="utf-8") as f:
+            f.write("\n".join(notes))
     progress("render", 100, "Rendered")
-
-    if transcript:
-        with open(os.path.splitext(out_path)[0] + ".txt", "w", encoding="utf-8") as f:
-            f.write(f"Source: {args.url}\nTitle: {title}\nLanguage: {lang}\n\nTranscript:\n{transcript}\n")
 
     if not settings.get("keepWorkFiles"):
         shutil.rmtree(args.work_dir, ignore_errors=True)
-    emit("done", file=out_path, title=title)
+    emit("done", file=files[0], files=files, folder=folder, count=len(files), title=title)
 
 
 def main():

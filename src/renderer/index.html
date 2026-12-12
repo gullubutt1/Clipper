@@ -68,6 +68,29 @@
       </div>
 
       <div class="card settings">
+        <div class="label">Long videos</div>
+        <div class="grid">
+          <label>When a video is long
+            <select data-key="longVideos">
+              <option value="clips">Cut into short clips</option>
+              <option value="whole">Keep as one video</option>
+            </select>
+          </label>
+          <label>Clips per video
+            <input type="number" min="1" max="30" data-key="clipsPerVideo" data-type="number" />
+          </label>
+          <label>Clip length
+            <select data-key="clipLength">
+              <option value="short">15–30 seconds</option>
+              <option value="medium">30–60 seconds</option>
+              <option value="long">45–90 seconds</option>
+            </select>
+          </label>
+        </div>
+        <p class="muted small">Reel Studio listens to the whole video and picks the strongest moments — each clip starts and ends on a full sentence.</p>
+      </div>
+
+      <div class="card settings">
         <div class="label">Captions</div>
         <div class="grid">
           <label class="check"><input type="checkbox" data-key="captions" /> Add captions</label>
