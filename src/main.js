@@ -7,9 +7,9 @@ const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
 
-const ENGINE_VERSION = 2; // bump when the package list changes, to re-run setup
+const ENGINE_VERSION = 3; // bump when the package list changes, to re-run setup
 const PYTHON_VERSION = '3.11';
-const PACKAGES = ['yt-dlp', 'faster-whisper', 'static-ffmpeg', 'fastembed'];
+const PACKAGES = ['yt-dlp', 'faster-whisper', 'static-ffmpeg', 'fastembed', 'kokoro-onnx'];
 
 let win = null;
 
@@ -34,6 +34,9 @@ const P = {
     app.isPackaged
       ? path.join(process.resourcesPath, 'engine', 'engine.py')
       : path.join(__dirname, '..', 'engine', 'engine.py'),
+  storyScript: () => path.join(path.dirname(P.engineScript()), 'story.py'),
+  stories: () => path.join(app.getPath('userData'), 'stories'),
+  history: () => path.join(app.getPath('userData'), 'stories', 'history.json'),
 };
 
 // ------------------------------------------------------------------ settings
@@ -53,6 +56,14 @@ function defaultSettings() {
     clipsPerVideo: 10,
     clipLength: 'medium',
     picker: 'auto',
+    // 3D Stories
+    assetsDir: path.join(app.getPath('documents'), 'Reel Studio Assets'),
+    blenderPath: '',
+    storyNiche: '',
+    storyVoice: 'am_michael',
+    storySpeed: 1.05,
+    storyQuality: 'final',
+    storyMusic: true,
   };
 }
 
@@ -242,10 +253,10 @@ async function runSetup() {
 
 let currentChild = null;
 
-function runEngine(args, { onProgress, onLog } = {}) {
+function runEngine(args, { onProgress, onLog, script, track = true } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(P.venvPython(), [P.engineScript(), ...args], { env: engineEnv(), windowsHide: true });
-    currentChild = child;
+    const child = spawn(P.venvPython(), [script || P.engineScript(), ...args], { env: engineEnv(), windowsHide: true });
+    if (track) currentChild = child;
     let result = null;
     let error = null;
     let retry = false;
@@ -285,7 +296,7 @@ function runEngine(args, { onProgress, onLog } = {}) {
     });
     child.on('error', reject);
     child.on('close', (code) => {
-      currentChild = null;
+      if (track) currentChild = null;
       if (result && code === 0) resolve(result);
       else {
         const err = new Error(error || (code === null ? 'Stopped.' : tail.join('\n') || `Engine exited (${code})`));
@@ -316,6 +327,10 @@ async function runQueue() {
       if (!job) break;
       const settings = loadSettings();
       fs.mkdirSync(settings.outDir, { recursive: true });
+      if (job.kind === 'story') {
+        await runStoryJob(job, settings);
+        continue;
+      }
       const rendering = job.phase === 'render';
       if (!job.workDir) job.workDir = path.join(P.work(), `job-${job.id}-${Date.now()}`);
       updateJob(job, {
@@ -417,11 +432,185 @@ ipcMain.handle('jobs:stop', () => {
   for (const j of jobs) if (j.status === 'queued') updateJob(j, { status: 'stopped', message: 'Stopped' });
   const working = jobs.find((j) => j.status === 'working');
   if (working) updateJob(working, { status: 'stopped', message: 'Stopped' });
-  if (currentChild) currentChild.kill();
+  if (currentChild) killTree(currentChild);
 });
 ipcMain.handle('jobs:clear', () => {
   for (let i = jobs.length - 1; i >= 0; i--) if (!['working', 'queued', 'review'].includes(jobs[i].status)) jobs.splice(i, 1);
   return jobs;
+});
+
+// ------------------------------------------------------------------ 3D stories
+
+// Blender runs as a child of the Python engine, so Stop has to end the whole process tree.
+function killTree(child) {
+  try {
+    if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+    else child.kill();
+  } catch {}
+}
+
+function versionKey(name) {
+  return (name.match(/\d+/g) || []).map(Number).reduce((acc, n) => acc * 1000 + n, 0);
+}
+
+function detectBlender() {
+  const saved = loadSettings().blenderPath;
+  if (saved && fs.existsSync(saved)) return saved;
+  const found = [];
+  if (process.platform === 'win32') {
+    const roots = [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], 'C:\\Program Files'].filter(Boolean);
+    for (const r of roots) {
+      const base = path.join(r, 'Blender Foundation');
+      if (!fs.existsSync(base)) continue;
+      for (const d of fs.readdirSync(base)) {
+        const exe = path.join(base, d, 'blender.exe');
+        if (fs.existsSync(exe)) found.push({ exe, v: versionKey(d) });
+      }
+    }
+    const steam = 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Blender\\blender.exe';
+    if (fs.existsSync(steam)) found.push({ exe: steam, v: 0 });
+  } else if (process.platform === 'darwin') {
+    for (const d of ['/Applications', path.join(app.getPath('home'), 'Applications')]) {
+      if (!fs.existsSync(d)) continue;
+      for (const a of fs.readdirSync(d).filter((n) => /^Blender.*\.app$/i.test(n))) {
+        const exe = path.join(d, a, 'Contents', 'MacOS', 'Blender');
+        if (fs.existsSync(exe)) found.push({ exe, v: versionKey(a) });
+      }
+    }
+  } else {
+    for (const d of (process.env.PATH || '').split(':').concat(['/snap/bin', '/usr/bin', '/usr/local/bin'])) {
+      const exe = path.join(d, 'blender');
+      if (fs.existsSync(exe)) found.push({ exe, v: 0 });
+    }
+  }
+  found.sort((a, b) => b.v - a.v);
+  return found.length ? found[0].exe : '';
+}
+
+function storyFile(name) {
+  fs.mkdirSync(P.stories(), { recursive: true });
+  return path.join(P.stories(), name);
+}
+
+// Quick engine calls for the 3D Stories panel (they don't touch the queue).
+async function storyCall(args) {
+  try {
+    const res = await runEngine(args, { script: P.storyScript(), track: false });
+    return { ok: true, ...res };
+  } catch (err) {
+    return { ok: false, error: err.message, retry: !!err.retry };
+  }
+}
+
+function imageData(file) {
+  try {
+    return 'data:image/png;base64,' + fs.readFileSync(file).toString('base64');
+  } catch {
+    return null;
+  }
+}
+
+async function runStoryJob(job, settings) {
+  const blender = detectBlender();
+  if (!job.workDir || job.mode !== 'preview') job.workDir = path.join(P.work(), `story-${job.id}-${Date.now()}`);
+  updateJob(job, {
+    status: 'working', step: job.mode === 'preview' ? 'blender' : 'voice', pct: null,
+    message: 'Starting', error: null,
+  });
+  const args = [
+    'make',
+    '--script-file', job.scriptFile,
+    '--work-dir', job.workDir,
+    '--out-dir', settings.outDir,
+    '--models-dir', P.models(),
+    '--assets-dir', settings.assetsDir || '',
+    '--blender', blender,
+    '--settings', JSON.stringify(settings),
+    '--mode', job.mode,
+  ];
+  try {
+    const res = await runEngine(args, {
+      script: P.storyScript(),
+      onProgress: (m) => updateJob(job, { step: m.step === 'model' ? 'voice' : m.step, pct: m.pct, message: m.message }),
+    });
+    if (res.preview) {
+      updateJob(job, {
+        status: 'done', message: `Preview ready: ${res.stills.length} shots, about ${res.seconds} s`,
+        stills: res.stills.map(imageData).filter(Boolean), title: (res.title || job.title) + ' (preview)',
+      });
+    } else {
+      updateJob(job, {
+        status: 'done', file: res.file, folder: res.folder, count: 1, title: res.title, message: 'Saved',
+      });
+    }
+  } catch (err) {
+    updateJob(job, { status: job.status === 'stopped' ? 'stopped' : 'error', message: err.message });
+  }
+}
+
+ipcMain.handle('story:ideasPrompt', () =>
+  storyCall(['ideas-prompt', '--history', P.history(), '--niche', loadSettings().storyNiche || ''])
+);
+ipcMain.handle('story:parseIdeas', (_e, reply) => {
+  const f = storyFile('ideas-reply.txt');
+  fs.writeFileSync(f, reply || '', 'utf8');
+  return storyCall(['parse-ideas', '--reply-file', f]);
+});
+ipcMain.handle('story:record', (_e, idea, decision) =>
+  storyCall(['record', '--history', P.history(), '--idea', JSON.stringify(idea), '--decision', decision])
+);
+ipcMain.handle('story:scriptPrompt', (_e, idea) => {
+  const f = storyFile('idea.json');
+  fs.writeFileSync(f, JSON.stringify(idea, null, 1), 'utf8');
+  return storyCall(['script-prompt', '--idea-file', f, '--assets-dir', loadSettings().assetsDir || '']);
+});
+ipcMain.handle('story:parseScript', (_e, reply) => {
+  const f = storyFile('script-reply.txt');
+  fs.writeFileSync(f, reply || '', 'utf8');
+  const out = storyFile(`script-${Date.now()}.json`);
+  return storyCall(['parse-script', '--reply-file', f, '--out-file', out, '--assets-dir', loadSettings().assetsDir || '']);
+});
+ipcMain.handle('story:make', (_e, scriptFile, mode, title) => {
+  if (!scriptFile || !fs.existsSync(scriptFile)) return { ok: false, error: 'Check the script first.' };
+  if (!detectBlender()) return { ok: false, error: "Blender wasn't found. Press 'Find Blender' in 3D Stories settings." };
+  const job = {
+    id: nextId++, kind: 'story', mode: mode || loadSettings().storyQuality || 'final',
+    scriptFile, url: mode === 'preview' ? 'Preview: one still per shot' : '3D story',
+    title: title || '3D story', status: 'queued', message: 'Waiting',
+  };
+  jobs.push(job);
+  send('job:update', { ...job });
+  runQueue();
+  return { ok: true, id: job.id };
+});
+ipcMain.handle('blender:detect', () => {
+  const exe = detectBlender();
+  return exe ? saveSettings({ blenderPath: exe }) : { ...loadSettings(), blenderPath: '' };
+});
+ipcMain.handle('blender:choose', async () => {
+  const r = await dialog.showOpenDialog(win, {
+    title: 'Choose the Blender program (blender.exe)',
+    properties: ['openFile'],
+    filters: process.platform === 'win32' ? [{ name: 'Blender', extensions: ['exe'] }] : [],
+  });
+  if (r.canceled || !r.filePaths[0]) return loadSettings();
+  let exe = r.filePaths[0];
+  if (exe.endsWith('.app')) exe = path.join(exe, 'Contents', 'MacOS', 'Blender');
+  return saveSettings({ blenderPath: exe });
+});
+ipcMain.handle('assets:open', () => {
+  const dir = loadSettings().assetsDir;
+  for (const sub of ['characters', 'props', 'music']) fs.mkdirSync(path.join(dir, sub), { recursive: true });
+  return shell.openPath(dir);
+});
+ipcMain.handle('assets:choose', async () => {
+  const r = await dialog.showOpenDialog(win, {
+    title: 'Folder with your 3D models and music',
+    defaultPath: loadSettings().assetsDir,
+    properties: ['openDirectory', 'createDirectory'],
+  });
+  if (r.canceled || !r.filePaths[0]) return loadSettings();
+  return saveSettings({ assetsDir: r.filePaths[0] });
 });
 
 // ------------------------------------------------------------------ window
@@ -446,6 +635,6 @@ function createWindow() {
 
 app.whenReady().then(createWindow);
 app.on('window-all-closed', () => {
-  if (currentChild) currentChild.kill();
+  if (currentChild) killTree(currentChild);
   app.quit();
 });

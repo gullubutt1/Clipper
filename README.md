@@ -23,9 +23,34 @@ A clip that covers a whole story from start to payoff scores highest. If fewer c
 
 Everything runs locally and is free: no API keys and no accounts.
 
+## 3D Stories (new)
+
+Original 3D crime-mystery Shorts made in Blender, so there's no one else's footage in them. Open the **3D Stories** tab:
+
+1. **Generate ideas.** Copy the prompt into Claude and paste the reply back. You get 5 crime mysteries, each with a hook, suspects and a hidden twist. **Accept** one, or **Reject** them all and generate again; rejected ideas aren't suggested again.
+2. **Script.** The script prompt is copied for you. Paste Claude's reply and press **Check script**. You'll see every shot, its narration, the estimated length, and which of your own models will be used.
+3. **Preview shots** renders one still per shot in a minute or two, so you can check the framing. **Make video** renders the whole Short.
+
+What the app does for each video:
+- **Voice:** a natural narrator voice made on your PC (Kokoro, free, no account). Choose the voice and speed in settings.
+- **3D:** Blender builds minimalist sets (apartment, office, museum, alley, study, vault, kitchen) with faceless mannequin characters and clue props, then animates the cameras and renders with EEVEE. Clues and the culprit glow with a red outline at the reveal, flashbacks turn black-and-white, and "alarm" scenes pulse red.
+- **Finish:** word-by-word captions (your caption settings), big on-screen text like "2:14 AM", background music from your folder (ducked under the voice), film grain and vignette.
+- **Saved to** `<your reels folder>/3D Stories/<date>_<title>/`: the MP4, `upload_info.txt` (YouTube title, description, hashtags, the twist) and `script.json`.
+
+**You need:** Blender 4.2 or newer (5.x recommended) installed normally. The app finds it in `C:\Program Files\Blender Foundation`, or you can choose `blender.exe` yourself. An NVIDIA GPU makes rendering much faster.
+
+**Your own models and music (optional).** Press **Open** next to *Your 3D models and music*:
+- `characters/guard.glb`: replaces the mannequin for the character with id `guard` (`.glb`, `.gltf`, `.fbx`, `.obj` or `.blend`; Mixamo FBX animations play automatically)
+- `props/keycard.glb`: replaces a prop, named by its id or type
+- `music/dark_mystery.mp3`: background music; put a mood word in the file name (mystery, tense, dark, noir)
+
+Only use models and music you're allowed to use, for example CC0 assets from Poly Haven, or your own.
+
+**Keep it original.** YouTube doesn't monetise mass-produced, template-looking videos. Reject weak ideas, vary sets and characters, and don't post too many a day.
+
 ## First launch
 
-The app installs its own engine the first time it opens (Python, the downloader, speech recognition, FFmpeg and the caption model). It takes a few minutes and needs about 1.5 GB of disk space. Nothing else needs installing, and you never open a terminal.
+The app installs its own engine the first time it opens (Python, the downloader, speech recognition, FFmpeg and the caption model). It takes a few minutes and needs about 2 GB of disk space (including the 3D Stories narrator voice). Nothing else needs installing, and you never open a terminal.
 
 ## Getting the installer (no terminal needed)
 
@@ -55,6 +80,9 @@ The app installs its own engine the first time it opens (Python, the downloader,
 
 ```
 engine/engine.py         Python engine: download → transcribe → captions → render
+engine/clips.py          Finds clips that make sense on their own
+engine/story.py          3D Stories: prompts, script checks, voice, timing, final video
+engine/blender/build_story.py   Runs inside Blender: sets, characters, props, cameras, render
 src/main.js              Desktop shell, first-run installer, job queue
 src/preload.js           Safe bridge between the window and the shell
 src/renderer/            The UI (HTML/CSS/JS)

@@ -32,7 +32,7 @@
         <li data-id="python"><span class="dot"></span><div><b>Python</b><small>A private copy, only for Reel Studio</small></div><em></em></li>
         <li data-id="packages"><span class="dot"></span><div><b>Engine packages</b><small>Downloader + speech recognition</small></div><em></em></li>
         <li data-id="ffmpeg"><span class="dot"></span><div><b>FFmpeg</b><small>Video rendering</small></div><em></em></li>
-        <li data-id="model"><span class="dot"></span><div><b>Speech model</b><small>For automatic captions</small></div><em></em></li>
+        <li data-id="model"><span class="dot"></span><div><b>AI models</b><small>Captions, clip finder and the 3D Stories narrator voice</small></div><em></em></li>
       </ol>
 
       <div class="bar"><div id="setupBar"></div></div>
@@ -50,6 +50,12 @@
   <!-- ============ MAIN APP ============ -->
   <main id="mainView" class="view hidden">
     <section class="left">
+      <nav class="tabs">
+        <button class="tab on" data-tab="clips">Clips from links</button>
+        <button class="tab" data-tab="story">3D Stories</button>
+      </nav>
+
+      <div id="clipsPanel" class="panel">
       <div class="card input-card">
         <label for="links" class="label">Reel links <span class="muted">— one per line</span></label>
         <textarea id="links" spellcheck="false" placeholder="https://www.instagram.com/reel/...&#10;https://youtube.com/shorts/...&#10;https://www.tiktok.com/@you/video/..."></textarea>
@@ -132,6 +138,101 @@
           </label>
         </div>
         <p class="muted small">"Use login from" helps with Instagram reels that need you signed in. Firefox works most reliably.</p>
+      </div>
+      </div>
+
+      <!-- ============ 3D STORIES ============ -->
+      <div id="storyPanel" class="panel hidden">
+        <div class="card">
+          <div class="label">1 · Story idea</div>
+          <p class="muted small">Claude pitches 5 original crime mysteries with a twist ending. Accept one, or reject them all to get 5 new ones. Rejected ideas aren't suggested again.</p>
+          <div class="row"><button id="genIdeas" class="gold big">Generate ideas</button></div>
+          <div id="ideasStep" class="review hidden">
+            <ol>
+              <li><b>Copy the prompt</b> and <b>open Claude</b>.</li>
+              <li>Paste it, send, then <b>paste Claude's whole reply</b> here.</li>
+            </ol>
+            <div class="btns">
+              <button class="gold small-btn" id="copyIdeas">Copy prompt</button>
+              <button class="ghost small-btn open-claude">Open Claude</button>
+            </div>
+            <textarea id="ideasReply" class="reply" spellcheck="false" placeholder='Paste Claude&#39;s reply here, e.g. {"ideas": [ ... ]}'></textarea>
+            <div id="ideasErr" class="err hidden"></div>
+            <div class="btns"><button class="gold small-btn" id="showIdeas">Show ideas</button></div>
+          </div>
+          <div id="ideasList" class="ideas"></div>
+        </div>
+
+        <div class="card hidden" id="scriptCard">
+          <div class="label">2 · Script</div>
+          <div id="chosenIdea" class="chosen"></div>
+          <div class="review">
+            <ol>
+              <li><b>Copy the script prompt</b>, paste it into Claude and send.</li>
+              <li><b>Paste Claude's reply</b> here and press Check script.</li>
+            </ol>
+            <div class="btns">
+              <button class="gold small-btn" id="copyScript">Copy script prompt</button>
+              <button class="ghost small-btn open-claude">Open Claude</button>
+            </div>
+            <textarea id="scriptReply" class="reply" spellcheck="false" placeholder='Paste Claude&#39;s reply here, e.g. {"title": "...", "shots": [ ... ]}'></textarea>
+            <div id="scriptErr" class="err hidden"></div>
+            <div class="btns"><button class="gold small-btn" id="checkScript">Check script</button></div>
+          </div>
+          <div id="scriptReport" class="report hidden"></div>
+          <div class="row hidden" id="makeRow">
+            <button id="previewStory" class="ghost">Preview shots (about 1–2 min)</button>
+            <button id="makeStory" class="gold big">Make video</button>
+          </div>
+        </div>
+
+        <div class="card settings">
+          <div class="label">3D Stories settings</div>
+          <div class="field-label">Blender</div>
+          <div class="folder-row">
+            <code id="blenderPath">Not found yet</code>
+            <button id="findBlender" class="ghost">Find</button>
+            <button id="chooseBlender" class="ghost">Choose…</button>
+          </div>
+          <div class="field-label">Your 3D models and music</div>
+          <div class="folder-row">
+            <code id="assetsDir"></code>
+            <button id="openAssets" class="ghost">Open</button>
+            <button id="changeAssets" class="ghost">Change</button>
+          </div>
+          <div class="grid">
+            <label>Narrator voice
+              <select data-key="storyVoice">
+                <option value="am_michael">Michael (US, deep)</option>
+                <option value="am_onyx">Onyx (US, dark)</option>
+                <option value="am_fenrir">Fenrir (US, rough)</option>
+                <option value="am_adam">Adam (US)</option>
+                <option value="bm_george">George (British)</option>
+                <option value="bm_lewis">Lewis (British)</option>
+                <option value="af_heart">Heart (US, female)</option>
+                <option value="af_bella">Bella (US, female)</option>
+                <option value="bf_emma">Emma (British, female)</option>
+              </select>
+            </label>
+            <label>Voice speed
+              <select data-key="storySpeed" data-type="number">
+                <option value="0.95">Slower</option><option value="1">Normal</option>
+                <option value="1.05">A bit faster (default)</option><option value="1.12">Fast</option>
+              </select>
+            </label>
+            <label>Quality
+              <select data-key="storyQuality">
+                <option value="final">Final (1080×1920)</option>
+                <option value="draft">Draft (half size, about 3× faster)</option>
+              </select>
+            </label>
+            <label class="check"><input type="checkbox" data-key="storyMusic" /> Background music from my music folder</label>
+            <label class="wide">Channel niche (Claude writes ideas for this)
+              <input type="text" data-key="storyNiche" placeholder="e.g. crime stories where the last second reveals a robber or murderer nobody expected" />
+            </label>
+          </div>
+          <p class="muted small">Captions use your caption settings from the Clips tab. Drop your own models in the assets folder (e.g. <i>characters/guard.glb</i>, <i>props/keycard.glb</i>) and music in <i>music/</i>. Anything missing is built from simple shapes.</p>
+        </div>
       </div>
     </section>
 
