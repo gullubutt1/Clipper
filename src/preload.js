@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('api', {
     scriptPrompt: (idea) => ipcRenderer.invoke('story:scriptPrompt', idea),
     parseScript: (reply) => ipcRenderer.invoke('story:parseScript', reply),
     make: (scriptFile, mode, title) => ipcRenderer.invoke('story:make', scriptFile, mode, title),
+    templates: () => ipcRenderer.invoke('story:templates'),
   },
   detectBlender: () => ipcRenderer.invoke('blender:detect'),
   chooseBlender: () => ipcRenderer.invoke('blender:choose'),

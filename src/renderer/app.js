@@ -423,3 +423,14 @@ $('#changeAssets').addEventListener('click', async () => {
   settings = await window.api.chooseAssets();
   fillSettings();
 });
+
+$('#makeTemplates').addEventListener('click', async () => {
+  const btn = $('#makeTemplates');
+  btn.disabled = true;
+  $('#templatesMsg').textContent = 'Blender is making 7 starter sets (about 30 s)…';
+  const res = await window.api.story.templates();
+  btn.disabled = false;
+  $('#templatesMsg').textContent = res.ok
+    ? 'Done: the folder is open. Dress a set in Blender, then save it into the sets folder (e.g. sets/office.blend).'
+    : res.error;
+});

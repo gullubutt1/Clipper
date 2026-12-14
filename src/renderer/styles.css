@@ -184,3 +184,5 @@ h2 { margin: 0; font: 700 24px var(--serif); }
 .stills { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 10px; }
 .stills img { width: 100%; border-radius: 6px; border: 1px solid var(--line); cursor: zoom-in; }
 .stills img.big { grid-column: 1 / -1; cursor: zoom-out; }
+
+.row.tight { margin: -4px 0 12px; align-items: center; }

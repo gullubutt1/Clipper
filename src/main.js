@@ -64,6 +64,12 @@ function defaultSettings() {
     storySpeed: 1.05,
     storyQuality: 'final',
     storyMusic: true,
+    storyTextures: true,
+    storyFog: true,
+    storyGlow: true,
+    storyMotionBlur: true,
+    storyHandheld: true,
+    storyGrade: true,
   };
 }
 
@@ -597,6 +603,13 @@ ipcMain.handle('blender:choose', async () => {
   let exe = r.filePaths[0];
   if (exe.endsWith('.app')) exe = path.join(exe, 'Contents', 'MacOS', 'Blender');
   return saveSettings({ blenderPath: exe });
+});
+ipcMain.handle('story:templates', async () => {
+  const blender = detectBlender();
+  if (!blender) return { ok: false, error: "Blender wasn't found. Press 'Find' next to Blender first." };
+  const res = await storyCall(['templates', '--assets-dir', loadSettings().assetsDir, '--blender', blender]);
+  if (res.ok && res.folder) shell.openPath(res.folder);
+  return res;
 });
 ipcMain.handle('assets:open', () => {
   const dir = loadSettings().assetsDir;

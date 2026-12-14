@@ -123,6 +123,99 @@ def material(name, color, rough=0.6, metal=0.0, emission=None, strength=0.0, tra
     return m
 
 
+_IMAGES = {}
+
+
+def _image(path, non_color=False):
+    key = (path, non_color)
+    if key not in _IMAGES:
+        img = bpy.data.images.load(path, check_existing=True)
+        if non_color:
+            try:
+                img.colorspace_settings.name = "Non-Color"
+            except Exception:
+                pass
+        _IMAGES[key] = img
+    return _IMAGES[key]
+
+
+def textured_material(name, tex, tint=None, tint_amount=0.55, rough_bias=0.0):
+    """PBR material from downloaded textures (diffuse / normal / roughness), box-projected in metres."""
+    m = bpy.data.materials.new(name)
+    try:
+        m.use_nodes = True
+    except Exception:
+        pass
+    nt = m.node_tree
+    bsdf = nt.nodes.get("Principled BSDF")
+    coord = nt.nodes.new("ShaderNodeTexCoord")
+    mapping = nt.nodes.new("ShaderNodeMapping")
+    size = float(tex.get("scale", 2.0))
+    mapping.inputs["Scale"].default_value = (1 / size, 1 / size, 1 / size)
+    nt.links.new(coord.outputs["Object"], mapping.inputs["Vector"])
+
+    def img_node(path, non_color):
+        n = nt.nodes.new("ShaderNodeTexImage")
+        n.image = _image(path, non_color)
+        n.projection = "BOX"
+        n.projection_blend = 0.3
+        nt.links.new(mapping.outputs["Vector"], n.inputs["Vector"])
+        return n
+
+    if tex.get("diff"):
+        d = img_node(tex["diff"], False)
+        if tint:
+            mix = nt.nodes.new("ShaderNodeMix")
+            mix.data_type = "RGBA"
+            mix.blend_type = "MULTIPLY"
+            mix.inputs[0].default_value = tint_amount
+            nt.links.new(d.outputs["Color"], mix.inputs[6])
+            mix.inputs[7].default_value = (*hex_rgb(tint), 1.0)
+            nt.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
+        else:
+            nt.links.new(d.outputs["Color"], bsdf.inputs["Base Color"])
+    if tex.get("rough"):
+        r = img_node(tex["rough"], True)
+        if rough_bias:
+            add = nt.nodes.new("ShaderNodeMath")
+            add.operation = "ADD"
+            add.use_clamp = True
+            add.inputs[1].default_value = rough_bias
+            nt.links.new(r.outputs["Color"], add.inputs[0])
+            nt.links.new(add.outputs[0], bsdf.inputs["Roughness"])
+        else:
+            nt.links.new(r.outputs["Color"], bsdf.inputs["Roughness"])
+    if tex.get("nor"):
+        n = img_node(tex["nor"], True)
+        nm = nt.nodes.new("ShaderNodeNormalMap")
+        nm.inputs["Strength"].default_value = 0.8
+        nt.links.new(n.outputs["Color"], nm.inputs["Color"])
+        nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+    return m
+
+
+USER_MATS = {}   # "floor" / "wall" / "wood" / "metal" / "fabric" -> [materials from assets/materials.blend]
+
+
+def load_user_materials(assets_dir):
+    path = os.path.join(assets_dir or "", "materials.blend")
+    if not assets_dir or not os.path.exists(path):
+        return
+    try:
+        with bpy.data.libraries.load(path, link=False) as (src, dst):
+            dst.materials = list(src.materials)
+    except Exception as e:
+        warn(f"Could not read materials.blend: {e}")
+        return
+    for m in dst.materials:
+        if m is None:
+            continue
+        kind = m.name.lower().split("_")[0]
+        if kind in ("floor", "wall", "wood", "metal", "fabric"):
+            USER_MATS.setdefault(kind, []).append(m)
+    warn(f"Loaded your materials: { {k: len(v) for k, v in USER_MATS.items()} }")
+
+
 def outline_material():
     if "Outline" in bpy.data.materials:
         return bpy.data.materials["Outline"]
@@ -399,6 +492,23 @@ class Location:
         self.slots = {}     # name -> (x, y, z) local surface points for props
         self.chair = None   # (x, y, facing angle)
         self.slot_use = {}
+        self.places = dict(PLACES)
+        self.textures = {}  # "floor" / "wall" / "furniture" -> downloaded texture set
+        self.custom = False  # True when the set comes from the user's own .blend
+
+    def surface(self, kind, color, rough=0.6, tint=None):
+        """Best material for a surface: the user's materials.blend, then downloaded textures, then flat colour."""
+        user_kind = {"furniture": "wood"}.get(kind, kind)
+        pool = USER_MATS.get(user_kind)
+        if pool:
+            return pool[sum(map(ord, self.id + kind)) % len(pool)]
+        tex = self.textures.get(kind)
+        if tex:
+            key = ("tex", self.id, kind)
+            if key not in _MATS:
+                _MATS[key] = textured_material(f"{self.id}_{kind}", tex, tint=tint)
+            return _MATS[key]
+        return material(f"{self.id}_{kind}", color, rough=rough)
 
     def p(self, x, y, z=0.0):
         return self.origin + Vector((x, y, z))
@@ -418,8 +528,8 @@ class Location:
 
 def build_room(loc, pal, back=True, left=True, right=True, door=True):
     r = loc.root
-    floor = material(f"{loc.id}_floor", pal["floor"], rough=0.55)
-    wall = material(f"{loc.id}_wall", pal["wall"], rough=0.85)
+    floor = loc.surface("floor", pal["floor"], rough=0.55)
+    wall = loc.surface("wall", pal["wall"], rough=0.85, tint=pal["wall"])
     trim = material(f"{loc.id}_trim", pal["trim"], rough=0.5)
     mesh("floor", "box", (W + 6, D + 8, 0.1), (0, D / 2 - 1, -0.05), mat=floor, parent=r)
     if back:
@@ -439,7 +549,7 @@ def build_room(loc, pal, back=True, left=True, right=True, door=True):
 def build_set(loc):
     pal = PALETTES[loc.type]
     r = loc.root
-    wood = material(f"{loc.id}_wood", "#6b4a33", rough=0.45)
+    wood = loc.surface("furniture", "#6b4a33", rough=0.45)
     dark = material(f"{loc.id}_dark", pal["trim"], rough=0.5)
     accent = material(f"{loc.id}_accent", pal["accent"], rough=0.6)
     metal = material("steel", "#8d9096", rough=0.3, metal=1.0)
@@ -499,7 +609,7 @@ def build_set(loc):
         loc.lamp = (-0.7, 5.4, 1.15)
 
     elif t == "museum":
-        marble = material("marble", "#e2ddd3", rough=0.25)
+        marble = loc.surface("floor", "#e2ddd3", rough=0.25) if loc.textures.get("floor") else material("marble", "#e2ddd3", rough=0.25)
         for i, x in enumerate((-2.2, 0.0, 2.2)):
             mesh(f"pedestal{i}", "box", (0.6, 0.6, 1.1), (x, 5.2, 0.55), mat=marble, parent=r, bevel=0.02)
         for i, x in enumerate((-2.6, 0.0, 2.6)):
@@ -516,7 +626,7 @@ def build_set(loc):
         loc.lamp = (0, 5.2, 2.8)
 
     elif t == "alley":
-        brick = material("brick", "#5a3a33", 0.9)
+        brick = loc.surface("wall", "#5a3a33", 0.9)
         mesh("far_wall", "box", (W, 0.3, 6), (0, D + 6, 3), mat=brick, parent=r)
         mesh("dumpster", "box", (1.6, 0.9, 1.1), (2.9, 4.6, 0.55), mat=material("dumpster", "#2f4a35", 0.6), parent=r, bevel=0.03)
         mesh("lid", "box", (1.65, 0.95, 0.06), (2.9, 4.6, 1.13), mat=dark, parent=r)
@@ -619,6 +729,196 @@ def light_set(loc):
         red = light("alarm", "POINT", (0, 5.5, 2.9), 0, (1, 0.1, 0.08), 0.3, parent=r)
         return red
     return None
+
+
+# ----------------------------------------------------------------- atmosphere
+
+FOG = {"day": 0.002, "night": 0.009, "noir": 0.014, "alarm": 0.012}
+
+
+def add_fog(loc, strength=1.0):
+    density = FOG.get(loc.mood, 0.015) * strength
+    if density <= 0:
+        return
+    m = bpy.data.materials.new(f"fog_{loc.id}")
+    try:
+        m.use_nodes = True
+    except Exception:
+        pass
+    nt = m.node_tree
+    for n in list(nt.nodes):
+        if n.type != "OUTPUT_MATERIAL":
+            nt.nodes.remove(n)
+    out = next(n for n in nt.nodes if n.type == "OUTPUT_MATERIAL")
+    vol = nt.nodes.new("ShaderNodeVolumePrincipled")
+    vol.inputs["Density"].default_value = density
+    inp = _input(vol, "Anisotropy")
+    if inp:
+        inp.default_value = 0.35   # light scatters forward: visible beams
+    nt.links.new(vol.outputs[0], out.inputs["Volume"])
+    # reaches well past every camera position, so the fog's edge is never in shot
+    o = mesh(f"fog_{loc.id}", "box", (W + 8, D + 12, H + 4), (0, D / 2 - 3, (H + 4) / 2 - 0.05), mat=m, parent=loc.root)
+    o.display_type = "WIRE"
+    o.visible_shadow = False
+
+
+WORLD_STRENGTH = {"day": 0.6, "night": 0.09, "noir": 0.05, "alarm": 0.05}
+
+
+def setup_world(scene, plan, mood):
+    """Dark backdrop for the camera; the HDRI (if any) only lights and reflects."""
+    world = bpy.data.worlds.new("World")
+    scene.world = world
+    try:
+        world.use_nodes = True
+    except Exception:
+        pass
+    nt = world.node_tree
+    out = next(n for n in nt.nodes if n.type == "OUTPUT_WORLD")
+    for n in list(nt.nodes):
+        if n is not out:
+            nt.nodes.remove(n)
+    dark = nt.nodes.new("ShaderNodeBackground")
+    dark.inputs["Color"].default_value = (0.008, 0.009, 0.012, 1)
+    dark.inputs["Strength"].default_value = 1.0
+    hdri = plan.get("hdri")
+    if hdri and os.path.exists(hdri):
+        env = nt.nodes.new("ShaderNodeTexEnvironment")
+        env.image = _image(hdri)
+        bg = nt.nodes.new("ShaderNodeBackground")
+        bg.inputs["Strength"].default_value = WORLD_STRENGTH.get(mood, 0.15)
+        nt.links.new(env.outputs["Color"], bg.inputs["Color"])
+        lp = nt.nodes.new("ShaderNodeLightPath")
+        mix = nt.nodes.new("ShaderNodeMixShader")
+        nt.links.new(lp.outputs["Is Camera Ray"], mix.inputs[0])
+        nt.links.new(bg.outputs[0], mix.inputs[1])
+        nt.links.new(dark.outputs[0], mix.inputs[2])
+        nt.links.new(mix.outputs[0], out.inputs[0])
+    else:
+        dark.inputs["Color"].default_value = (0.01, 0.011, 0.014, 1)
+        nt.links.new(dark.outputs[0], out.inputs[0])
+
+
+def setup_glow(scene, strength=0.5):
+    """Soft bloom on lamps, screens, the alarm light and clue outlines (Blender compositor)."""
+    try:
+        ng = bpy.data.node_groups.new("ReelStudioGlow", "CompositorNodeTree")
+        rl = ng.nodes.new("CompositorNodeRLayers")
+        gl = ng.nodes.new("CompositorNodeGlare")
+        for v in ("Bloom", "BLOOM", "Fog Glow", "FOG_GLOW"):
+            try:
+                gl.inputs["Type"].default_value = v
+                break
+            except Exception:
+                continue
+        for name, val in (("Threshold", 0.9), ("Strength", strength), ("Size", 0.6), ("Quality", "Medium")):
+            try:
+                gl.inputs[name].default_value = val
+            except Exception:
+                pass
+        out = ng.nodes.new("NodeGroupOutput")
+        ng.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+        ng.links.new(rl.outputs["Image"], gl.inputs["Image"])
+        ng.links.new(gl.outputs[0], out.inputs[0])
+        scene.compositing_node_group = ng
+        try:
+            scene.render.use_compositing = True
+        except Exception:
+            pass
+    except Exception as e:
+        warn(f"Glow skipped: {e}")
+
+
+# ----------------------------------------------------------------- the user's own sets (.blend)
+
+def _anchor_name(name):
+    return name.lower().split(".")[0]
+
+
+def load_user_set(loc, path):
+    """Append a whole set the user dressed (e.g. with BlenderKit). Named empties mark the spots:
+    place_left / place_center / ..., slot_table / slot_wall / ..., chair, lamp, door.
+    Returns True if the set brings its own lights."""
+    try:
+        with bpy.data.libraries.load(path, link=False) as (src, dst):
+            dst.objects = list(src.objects)
+    except Exception as e:
+        warn(f"Could not open set {path}: {e}")
+        return None
+    objs = [o for o in dst.objects if o is not None and o.type != "CAMERA"]
+    for o in objs:
+        collection().objects.link(o)
+    for o in objs:
+        if o.parent is None:
+            o.parent = loc.root
+    bpy.context.view_layer.update()
+    has_lights = False
+    for o in objs:
+        if o.type == "LIGHT":
+            has_lights = True
+        if o.type != "EMPTY":
+            continue
+        n = _anchor_name(o.name)
+        local = o.matrix_world.translation - loc.origin
+        if n.startswith("place_"):
+            loc.places[n[6:]] = (local.x, local.y)
+        elif n.startswith("slot_"):
+            loc.slots[n[5:]] = (local.x, local.y, local.z)
+        elif n == "chair":
+            loc.chair = (local.x, local.y, o.matrix_world.to_euler().z)
+        elif n == "lamp":
+            loc.lamp = (local.x, local.y, local.z)
+        elif n == "door":
+            loc.places["door"] = (local.x, local.y)
+    loc.slots.setdefault("floor", (0.9, 2.6, 0.0))
+    if "table" not in loc.slots:
+        loc.slots["table"] = (0.0, 4.5, 0.0)
+    if not hasattr(loc, "lamp"):
+        loc.lamp = (0, 4, 2.8)
+    loc.custom = True
+    return has_lights
+
+
+def make_templates(out_dir):
+    """One starter .blend per set type, with the named spots the story builder looks for."""
+    os.makedirs(out_dir, exist_ok=True)
+    made = []
+    for t in [x for x in LOCATION_TYPES if x != "lineup"]:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        _MATS.clear()      # the reset deletes materials/images: drop cached references
+        _IMAGES.clear()
+        scene = bpy.context.scene
+        scene.render.resolution_x, scene.render.resolution_y = 1080, 1920
+        setup_world(scene, {}, "night")
+        L = Location("set", t, "night", (0, 0, 0))
+        build_set(L)
+        light_set(L)
+        for name, (x, y) in PLACES.items():
+            e = empty(f"place_{name}", (x, y, 0), L.root)
+            e.empty_display_type = "SINGLE_ARROW"
+            e.empty_display_size = 0.6
+        for name, (x, y, z) in L.slots.items():
+            e = empty(f"slot_{name}", (x, y, z), L.root)
+            e.empty_display_type = "CUBE"
+            e.empty_display_size = 0.08
+        if L.chair:
+            e = empty("chair", (L.chair[0], L.chair[1], 0), L.root)
+            e.rotation_euler = (0, 0, L.chair[2])
+            e.empty_display_type = "SINGLE_ARROW"
+        empty("lamp", L.lamp, L.root).empty_display_type = "SPHERE"
+        cam, target = make_camera("PREVIEW_CAM (how stories see the set)", 18)
+        cam.location = (1.2, -3.0, 2.4)
+        target.location = (0, 4.0, 1.0)
+        scene.camera = cam
+        note = text("README_note", "Dress this set (BlenderKit etc), keep the named empties,\n"
+                    "then save as  sets/" + t + ".blend  in your assets folder", (0, -0.5, 0.02), size=0.18,
+                    rot=(0, 0, 0))
+        note.hide_render = True
+        path = os.path.join(out_dir, f"{t}.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path, compress=True)
+        made.append(path)
+        progress("templates", len(made) / 7 * 100, f"Template {t} saved")
+    return made
 
 
 # ----------------------------------------------------------------- props
@@ -1082,6 +1382,22 @@ def configure_render(scene, plan, mode, engine_override):
                 continue
     except Exception:
         pass
+    fx = plan.get("fx", {})
+    if mode != "preview" and fx.get("motion_blur", True):
+        try:
+            r.use_motion_blur = True
+            r.motion_blur_shutter = 0.35
+            r.motion_blur_position = "START"   # blur toward the next frame: no smear when a shot cuts in
+        except Exception:
+            pass
+    for attr, val in (("volumetric_end", 30.0), ("volumetric_samples", 48 if mode != "preview" else 24),
+                      ("use_volumetric_shadows", True)):
+        try:
+            setattr(scene.eevee, attr, val)
+        except Exception:
+            pass
+    if fx.get("glow", True):
+        setup_glow(scene, float(fx.get("glow_strength", 0.45)))
     r.image_settings.file_format = "PNG"
     try:
         r.image_settings.color_mode = "RGB"
@@ -1094,16 +1410,10 @@ def configure_render(scene, plan, mode, engine_override):
 
 def build(plan, assets_dir):
     scene = bpy.context.scene
-    world = bpy.data.worlds.new("World")
-    scene.world = world
-    try:
-        world.use_nodes = True
-    except Exception:
-        pass
-    bg = world.node_tree.nodes.get("Background") if world.node_tree else None
-    if bg:
-        bg.inputs["Color"].default_value = (0.01, 0.011, 0.014, 1)
-        bg.inputs["Strength"].default_value = 1.0
+    first_mood = (plan.get("locations") or [{}])[0].get("mood", "night")
+    setup_world(scene, plan, first_mood)
+    load_user_materials(assets_dir)
+    fx = plan.get("fx", {})
 
     random.seed(plan.get("title", "story"))
     shots = plan["shots"]
@@ -1118,10 +1428,21 @@ def build(plan, assets_dir):
     alarm_lights = []
     for i, (lid, spec) in enumerate(loc_specs.items()):
         L = Location(lid, spec.get("type", "apartment"), spec.get("mood", "night"), (i * SPACING, 0, 0))
-        build_set(L)
-        al = light_set(L)
+        L.textures = (plan.get("surfaces") or {}).get(lid, {})
+        set_file = find_asset(assets_dir, "sets", lid, spec.get("type")) if spec.get("type") != "lineup" else None
+        own_lights = load_user_set(L, set_file) if set_file else None
+        if own_lights is None:
+            build_set(L)
+        if own_lights:
+            al = None
+            if L.mood == "alarm":
+                al = light("alarm", "POINT", (0, 5.5, 2.9), 0, (1, 0.1, 0.08), 0.3, parent=L.root)
+        else:
+            al = light_set(L)
         if al:
             alarm_lights.append(al)
+        if fx.get("fog", True):
+            add_fog(L, float(fx.get("fog_strength", 1.0)))
         locs[lid] = L
     progress("blender", 15, "Sets built")
 
@@ -1163,7 +1484,7 @@ def build(plan, assets_dir):
         L = locs.get(lid) or next(iter(locs.values()))
         if L.mood == "alarm":
             alarm_on.append((f0, f1))
-        door = L.p(*PLACES["door"]) if L.type not in ("alley", "lineup") else L.p(-3.6, 1.0)
+        door = L.p(*L.places["door"]) if (L.custom or L.type not in ("alley", "lineup")) else L.p(-3.6, 1.0)
 
         # characters in this shot
         appearances = shot.get("characters", [])
@@ -1181,7 +1502,7 @@ def build(plan, assets_dir):
                     pp = world_pos(props[pl]["holder"])
                     positions[a["id"]] = Vector((pp.x, pp.y - 0.75, 0))
                 else:
-                    positions[a["id"]] = L.p(*PLACES.get(pl, PLACES["center"]))
+                    positions[a["id"]] = L.p(*L.places.get(pl, L.places.get("center", PLACES["center"])))
 
         # focus point for the camera
         focus_id = shot.get("focus")
@@ -1205,18 +1526,34 @@ def build(plan, assets_dir):
 
         lens, p0, p1, t0, t1, dof = camera_moves(stype, focus, L.origin, size)
         cam, target = make_camera(f"CAM_{si + 1:02d}", lens)
-        cam.location = p0
-        cam.keyframe_insert("location", frame=f0)
-        cam.location = p1
-        cam.keyframe_insert("location", frame=f1)
-        target.location = t0
-        target.keyframe_insert("location", frame=f0)
-        target.location = t1
-        target.keyframe_insert("location", frame=f1)
+        # Ease-out push (quick start, gentle settle) plus a slow handheld drift.
+        shake = float(fx.get("handheld", 1.0)) * {"overhead": 0.3, "establishing": 0.5, "lineup": 0.5}.get(stype, 1.0)
+        dist = max(0.3, (p1 - t1).length)
+        amp = dist * 0.006 * shake
+        rng = random.Random(f"{plan.get('title')}-{si}")
+        n = max(2, (f1 - f0) // 9)
+        for k in range(n + 1):
+            u = k / n
+            e = 1 - (1 - u) ** 3
+            fr = f0 + round(u * (f1 - f0))
+            jit = (lambda a: Vector((rng.uniform(-a, a), rng.uniform(-a, a), rng.uniform(-a, a)))) if 0 < k < n else (lambda a: Vector())
+            cam.location = p0.lerp(p1, e) + jit(amp * 0.35)
+            cam.keyframe_insert("location", frame=fr)
+            target.location = t0.lerp(t1, e) + jit(amp)
+            target.keyframe_insert("location", frame=fr)
         if dof:
+            # rack focus: start focused a little in front of the subject, pull onto it
+            fe = empty(f"CAM_{si + 1:02d}_focus")
+            near = t0 + (p0 - t0) * 0.4
+            fe.location = near
+            fe.keyframe_insert("location", frame=f0)
+            fe.location = t0.lerp(t1, 0.3)
+            fe.keyframe_insert("location", frame=min(f1, f0 + 16))
+            fe.location = t1
+            fe.keyframe_insert("location", frame=f1)
             cam.data.dof.use_dof = True
-            cam.data.dof.focus_object = target
-            cam.data.dof.aperture_fstop = dof[1]
+            cam.data.dof.focus_object = fe
+            cam.data.dof.aperture_fstop = dof[1] * 0.85
         if stype in ("reveal", "face", "character", "medium", "portrait"):
             head = focus + Vector((0, 0, 1.5))
             lights = [light(f"face_key_{si}", "AREA", head + Vector((0.8, -1.6, 0.5)), 0, (1, 0.9, 0.8), 1.2),
@@ -1313,13 +1650,19 @@ def _as_list(v):
 def main():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     ap = argparse.ArgumentParser()
-    ap.add_argument("--plan", required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--plan", default="")
+    ap.add_argument("--template", default="")  # write starter set .blend files to this folder
+    ap.add_argument("--out", default="")
     ap.add_argument("--mode", default="final", choices=["final", "draft", "preview"])
     ap.add_argument("--assets", default="")
     ap.add_argument("--engine", default="")   # developer override, e.g. CYCLES or BLENDER_WORKBENCH
     ap.add_argument("--save-blend", default="")
     args = ap.parse_args(argv)
+
+    if args.template:
+        made = make_templates(args.template)
+        emit("done", templates=made, folder=args.template)
+        return
 
     with open(args.plan, encoding="utf-8") as f:
         plan = json.load(f)
