@@ -5,6 +5,13 @@ const STAGES = [
   ['transcribe', 'Captions'],
   ['render', 'Render'],
 ];
+const STORY_STAGES = [
+  ['voice', 'Voice'],
+  ['blender', '3D render'],
+  ['finish', 'Captions + music'],
+];
+const PREVIEW_STAGES = [['blender', 'Preview stills']];
+const stagesFor = (job) => (job.kind !== 'story' ? STAGES : job.mode === 'preview' ? PREVIEW_STAGES : STORY_STAGES);
 
 let settings = {};
 const jobEls = new Map();
@@ -74,6 +81,10 @@ window.api.onSetupProgress((d) => {
 function fillSettings() {
   $('#outDir').textContent = settings.outDir;
   $('#outDir').title = settings.outDir;
+  $('#assetsDir').textContent = settings.assetsDir || '';
+  $('#assetsDir').title = settings.assetsDir || '';
+  $('#blenderPath').textContent = settings.blenderPath || 'Not found yet. Press Find, or Choose blender.exe';
+  $('#blenderPath').title = settings.blenderPath || '';
   document.querySelectorAll('[data-key]').forEach((el) => {
     const v = settings[el.dataset.key];
     if (el.type === 'checkbox') el.checked = !!v;
@@ -132,8 +143,9 @@ function renderJob(job) {
   el.querySelector('.title').textContent = job.title || (job.status === 'done' ? 'Reel' : 'Reel #' + job.id);
   el.querySelector('.url').textContent = job.url;
 
-  const stageIndex = STAGES.findIndex(([k]) => k === job.step);
-  el.querySelector('.pills').innerHTML = STAGES.map(([k, label], i) => {
+  const stages = stagesFor(job);
+  const stageIndex = stages.findIndex(([k]) => k === job.step);
+  el.querySelector('.pills').innerHTML = stages.map(([k, label], i) => {
     let cls = 'pill';
     if (job.status === 'done' || (stageIndex > i)) cls += ' ok';
     else if (job.status === 'working' && stageIndex === i) cls += ' on';
@@ -153,10 +165,11 @@ function renderJob(job) {
       : job.status === 'review'
       ? `${job.autoCount || 0} clips found automatically — let Claude double-check them:`
       : job.status === 'done'
-      ? job.count > 1 ? `Saved ${job.count} clips ✓` : 'Saved to your folder ✓'
+      ? job.stills ? job.message : job.count > 1 ? `Saved ${job.count} clips ✓` : 'Saved to your folder ✓'
       : job.message || '';
 
   renderReview(el, job);
+  renderStills(el, job);
 
   const actions = el.querySelector('.actions');
   actions.innerHTML = '';
@@ -172,6 +185,34 @@ function renderJob(job) {
     }
     actions.appendChild(b);
   }
+  if (job.status === 'done' && job.stills && job.scriptFile) {
+    const b = document.createElement('button');
+    b.className = 'gold small-btn';
+    b.textContent = 'Make full video';
+    b.onclick = async () => {
+      const res = await window.api.story.make(job.scriptFile, settings.storyQuality, job.title.replace(/ \(preview\)$/, ''));
+      if (!res.ok) alert(res.error);
+    };
+    actions.appendChild(b);
+  }
+}
+
+function renderStills(el, job) {
+  let box = el.querySelector('.stills');
+  if (!job.stills || !job.stills.length) {
+    if (box) box.remove();
+    return;
+  }
+  if (box) return;
+  box = document.createElement('div');
+  box.className = 'stills';
+  for (const src of job.stills) {
+    const img = document.createElement('img');
+    img.src = src;
+    img.onclick = () => img.classList.toggle('big');
+    box.appendChild(img);
+  }
+  el.querySelector('.status').before(box);
 }
 
 boot();
@@ -228,3 +269,157 @@ function renderReview(el, job) {
   err.textContent = job.error || '';
   err.classList.toggle('hidden', !job.error);
 }
+
+// ------------------------------------------------------------ tabs
+
+document.querySelectorAll('.tab').forEach((t) =>
+  t.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach((x) => x.classList.toggle('on', x === t));
+    $('#clipsPanel').classList.toggle('hidden', t.dataset.tab !== 'clips');
+    $('#storyPanel').classList.toggle('hidden', t.dataset.tab !== 'story');
+    if (t.dataset.tab === 'story' && !settings.blenderPath) findBlender(true);
+  })
+);
+
+// ------------------------------------------------------------ 3D stories
+
+const story = { ideas: [], idea: null, scriptPrompt: '', scriptFile: '', script: null };
+const esc = (t) => String(t ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+function showErr(id, msg) {
+  const e = $(id);
+  e.textContent = msg || '';
+  e.classList.toggle('hidden', !msg);
+}
+
+async function copyWithFeedback(btn, text) {
+  await window.api.copyText(text || '');
+  const old = btn.textContent;
+  btn.textContent = 'Copied ✓';
+  setTimeout(() => (btn.textContent = old), 1800);
+}
+
+document.querySelectorAll('.open-claude').forEach((b) => (b.onclick = () => window.api.openClaude()));
+
+let ideasPrompt = '';
+$('#genIdeas').addEventListener('click', async () => {
+  const res = await window.api.story.ideasPrompt();
+  if (!res.ok) return showErr('#ideasErr', res.error);
+  ideasPrompt = res.prompt;
+  $('#ideasStep').classList.remove('hidden');
+  $('#ideasReply').value = '';
+  showErr('#ideasErr', '');
+  await copyWithFeedback($('#copyIdeas'), ideasPrompt);
+  $('#genIdeas').textContent = 'Generate new ideas';
+});
+$('#copyIdeas').addEventListener('click', (e) => copyWithFeedback(e.target, ideasPrompt));
+
+$('#showIdeas').addEventListener('click', async () => {
+  const reply = $('#ideasReply').value;
+  if (!reply.includes('{')) return showErr('#ideasErr', "Paste Claude's whole reply first: it should contain the JSON with the ideas.");
+  const res = await window.api.story.parseIdeas(reply);
+  if (!res.ok) return showErr('#ideasErr', res.error);
+  showErr('#ideasErr', '');
+  story.ideas = res.ideas;
+  renderIdeas();
+  $('#ideasStep').classList.add('hidden');
+});
+
+function renderIdeas() {
+  const list = $('#ideasList');
+  list.innerHTML = '';
+  for (const idea of story.ideas) {
+    const d = document.createElement('div');
+    d.className = 'idea' + (idea.rejected ? ' rejected' : '');
+    d.innerHTML = `
+      <h3>${esc(idea.title)}</h3>
+      <p>${esc(idea.logline)}</p>
+      <p><b>Hook:</b> “${esc(idea.hook)}”</p>
+      <p><b>Suspects:</b> ${esc((idea.suspects || []).join(', '))}</p>
+      <details><summary>Show the twist (spoiler)</summary>
+        <p><b>Culprit:</b> ${esc(idea.culprit)}</p>
+        <p><b>Clue:</b> ${esc(idea.key_clue)}</p>
+        <p><b>Twist:</b> ${esc(idea.twist)}</p>
+      </details>
+      <div class="btns">
+        <button class="gold small-btn accept">Accept</button>
+        <button class="ghost small-btn reject">Reject</button>
+      </div>`;
+    d.querySelector('.accept').onclick = () => acceptIdea(idea);
+    d.querySelector('.reject').onclick = async () => {
+      idea.rejected = true;
+      await window.api.story.record(idea, 'rejected');
+      renderIdeas();
+      if (story.ideas.every((i) => i.rejected)) {
+        list.insertAdjacentHTML('beforeend', '<p class="muted small">All rejected. Press <b>Generate new ideas</b>: Claude will avoid these.</p>');
+      }
+    };
+    if (idea.rejected) d.querySelector('.btns').remove();
+    list.appendChild(d);
+  }
+}
+
+async function acceptIdea(idea) {
+  await window.api.story.record(idea, 'accepted');
+  story.idea = idea;
+  story.ideas = [];
+  renderIdeas();
+  const res = await window.api.story.scriptPrompt(idea);
+  if (!res.ok) return showErr('#scriptErr', res.error);
+  story.scriptPrompt = res.prompt;
+  $('#scriptCard').classList.remove('hidden');
+  $('#chosenIdea').innerHTML = `<b>${esc(idea.title)}</b>${esc(idea.logline)}`;
+  $('#scriptReply').value = '';
+  $('#scriptReport').classList.add('hidden');
+  $('#makeRow').classList.add('hidden');
+  showErr('#scriptErr', '');
+  await copyWithFeedback($('#copyScript'), story.scriptPrompt);
+  $('#scriptCard').scrollIntoView({ behavior: 'smooth' });
+}
+$('#copyScript').addEventListener('click', (e) => copyWithFeedback(e.target, story.scriptPrompt));
+
+$('#checkScript').addEventListener('click', async () => {
+  const reply = $('#scriptReply').value;
+  if (!reply.includes('{')) return showErr('#scriptErr', "Paste Claude's whole reply first: it should contain the script JSON.");
+  const res = await window.api.story.parseScript(reply);
+  if (!res.ok) return showErr('#scriptErr', res.error);
+  showErr('#scriptErr', '');
+  story.script = res.script;
+  story.scriptFile = res.scriptFile;
+  const r = res.report;
+  const a = r.assets;
+  $('#scriptReport').innerHTML = `
+    <h4>${esc(res.script.title)}</h4>
+    <div>${r.shots} shots · ${r.words} words · about ${r.seconds} seconds</div>
+    ${(res.warnings || []).map((w) => `<div class="warn">⚠ ${esc(w)}</div>`).join('')}
+    <ol>${res.script.shots.map((s) => `<li><span>${esc(s.shot)}</span>${esc(s.narration || '(no narration)')}</li>`).join('')}</ol>
+    <div class="assets">Your models used: ${a.found.length ? esc(a.found.join(', ')) : 'none'}<br/>
+    Built from shapes: ${esc(a.builtin.join(', ') || 'nothing')}<br/>
+    Music: ${settings.storyMusic ? (a.music.length ? esc(a.music.join(', ')) : 'none in your music folder') : 'off'}</div>`;
+  $('#scriptReport').classList.remove('hidden');
+  $('#makeRow').classList.remove('hidden');
+});
+
+async function queueStory(mode) {
+  if (!story.scriptFile) return;
+  const res = await window.api.story.make(story.scriptFile, mode, story.script && story.script.title);
+  if (!res.ok) showErr('#scriptErr', res.error);
+}
+$('#previewStory').addEventListener('click', () => queueStory('preview'));
+$('#makeStory').addEventListener('click', () => queueStory(settings.storyQuality || 'final'));
+
+async function findBlender(quiet) {
+  settings = await window.api.detectBlender();
+  fillSettings();
+  if (!settings.blenderPath && !quiet) alert("Couldn't find Blender. Press Choose… and pick blender.exe (usually in C:\\Program Files\\Blender Foundation).");
+}
+$('#findBlender').addEventListener('click', () => findBlender(false));
+$('#chooseBlender').addEventListener('click', async () => {
+  settings = await window.api.chooseBlender();
+  fillSettings();
+});
+$('#openAssets').addEventListener('click', () => window.api.openAssets());
+$('#changeAssets').addEventListener('click', async () => {
+  settings = await window.api.chooseAssets();
+  fillSettings();
+});

@@ -338,6 +338,9 @@ def cmd_selfcheck(args):
     progress("model", None, "Downloading meaning model (helps clips make sense)")
     import clips as cl
     cl.embed_sentences([{"text": "Hello there."}], os.path.join(args.models_dir, "meaning"))
+    progress("model", None, "Downloading the narrator voice for 3D Stories")
+    import story
+    story.ensure_voice_model(args.models_dir)
     progress("model", 100, "Models ready")
     emit("done", message="Engine ready")
 

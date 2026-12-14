@@ -154,3 +154,33 @@ h2 { margin: 0; font: 700 24px var(--serif); }
 .review .btns { display: flex; gap: 8px; flex-wrap: wrap; }
 .review textarea { min-height: 90px; font-size: 12px; }
 .review .err { color: var(--red); font-size: 12px; white-space: pre-wrap; }
+
+/* ---------- tabs + 3D stories ---------- */
+.tabs { display: flex; gap: 6px; background: var(--well); border: 1px solid var(--line); border-radius: 12px; padding: 4px; }
+.tab { flex: 1; background: transparent; color: var(--ivory-dim); border: 0; border-radius: 9px; }
+.tab.on { background: var(--panel-2); color: var(--gold-hi); box-shadow: inset 0 0 0 1px var(--line); }
+.panel { display: flex; flex-direction: column; gap: 16px; }
+.field-label { font-size: 12px; color: var(--ivory-dim); margin: 4px 0 6px; }
+.settings .folder-row { margin-bottom: 12px; }
+.settings label.wide { grid-column: 1 / -1; }
+.ideas { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.idea { background: var(--well); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+.idea h3 { margin: 0 0 4px; font: 700 17px var(--serif); color: var(--ivory); }
+.idea p { margin: 3px 0; font-size: 13px; color: var(--ivory-dim); }
+.idea p b { color: var(--ivory); font-weight: 600; }
+.idea details { margin-top: 6px; font-size: 12px; color: var(--ivory-dim); }
+.idea summary { cursor: pointer; color: var(--gold); }
+.idea .btns { display: flex; gap: 8px; margin-top: 10px; }
+.idea.rejected { opacity: .4; }
+.chosen { background: var(--well); border-left: 3px solid var(--gold); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 13px; }
+.chosen b { font: 700 16px var(--serif); display: block; margin-bottom: 2px; }
+.report { margin-top: 12px; background: var(--well); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; font-size: 13px; }
+.report h4 { margin: 0 0 6px; font: 700 16px var(--serif); }
+.report ol { margin: 8px 0; padding-left: 22px; color: var(--ivory-dim); max-height: 220px; overflow-y: auto; }
+.report ol li { margin: 3px 0; }
+.report ol li span { color: var(--gold); font-size: 11px; text-transform: uppercase; letter-spacing: .6px; margin-right: 6px; }
+.report .warn { color: #e6b26a; margin: 4px 0; }
+.report .assets { color: var(--ivory-dim); font-size: 12px; margin-top: 6px; }
+.stills { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 10px; }
+.stills img { width: 100%; border-radius: 6px; border: 1px solid var(--line); cursor: zoom-in; }
+.stills img.big { grid-column: 1 / -1; cursor: zoom-out; }

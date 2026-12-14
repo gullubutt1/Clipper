@@ -15,6 +15,18 @@ contextBridge.exposeInMainWorld('api', {
   copyText: (t) => ipcRenderer.invoke('clipboard:write', t),
   openClaude: () => ipcRenderer.invoke('claude:open'),
   clearJobs: () => ipcRenderer.invoke('jobs:clear'),
+  story: {
+    ideasPrompt: () => ipcRenderer.invoke('story:ideasPrompt'),
+    parseIdeas: (reply) => ipcRenderer.invoke('story:parseIdeas', reply),
+    record: (idea, decision) => ipcRenderer.invoke('story:record', idea, decision),
+    scriptPrompt: (idea) => ipcRenderer.invoke('story:scriptPrompt', idea),
+    parseScript: (reply) => ipcRenderer.invoke('story:parseScript', reply),
+    make: (scriptFile, mode, title) => ipcRenderer.invoke('story:make', scriptFile, mode, title),
+  },
+  detectBlender: () => ipcRenderer.invoke('blender:detect'),
+  chooseBlender: () => ipcRenderer.invoke('blender:choose'),
+  openAssets: () => ipcRenderer.invoke('assets:open'),
+  chooseAssets: () => ipcRenderer.invoke('assets:choose'),
   onSetupProgress: (cb) => ipcRenderer.on('setup:progress', (_e, d) => cb(d)),
   onJobUpdate: (cb) => ipcRenderer.on('job:update', (_e, d) => cb(d)),
 });

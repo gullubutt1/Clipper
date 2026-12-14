@@ -1,0 +1,886 @@
+"""
+Reel Studio - 3D Stories engine
+
+Makes minimalist 3D crime-mystery Shorts with Blender, using Claude through free
+copy-paste for the writing.
+
+Commands (all print one JSON object per line on stdout, like engine.py):
+  ideas-prompt   history -> prompt asking Claude for 5 story ideas
+  parse-ideas    Claude's reply -> list of ideas
+  record         remember an idea as accepted / rejected (so ideas don't repeat)
+  script-prompt  chosen idea -> prompt asking Claude for the full shot-by-shot script
+  parse-script   Claude's reply -> checked script + report (shots, length, assets)
+  make           script -> voiceover -> Blender -> captions -> 1080x1920 MP4
+                 (--mode preview renders one still per shot instead, in about a minute)
+  voice-setup    download the local voice model (first-run setup)
+"""
+
+import argparse
+import datetime as dt
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import traceback
+import urllib.request
+import wave
+
+from engine import (FPS, H, W, ass_time, build_ass, emit, get_ffmpeg, log, progress,
+                    safe_name, unique_path)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BLENDER_SCRIPT = os.path.join(HERE, "blender", "build_story.py")
+
+# Building blocks the Blender script knows how to make. Keep in sync with blender/build_story.py.
+LOCATION_TYPES = ["apartment", "office", "museum", "alley", "study", "vault", "kitchen"]
+MOODS = ["night", "day", "noir", "alarm"]
+PROP_TYPES = ["key", "keycard", "phone", "letter", "receipt", "photo", "glass", "cup", "bottle", "vase",
+              "watch", "ring", "necklace", "jewel", "painting", "bag", "briefcase", "safe", "candlestick",
+              "laptop", "book", "glove", "umbrella", "flashlight", "clock", "footprints", "chalk_outline"]
+PROP_PLACES = ["table", "floor", "wall", "shelf", "pedestal", "counter"]
+SHOT_TYPES = ["establishing", "wide", "closeup", "character", "reveal", "overhead", "dolly", "lineup", "low"]
+ACTIONS = ["idle", "nervous", "walk", "run", "point", "look", "talk", "sit", "turn", "fall", "lying",
+           "crouch", "hands_up"]
+PLACES = ["left", "center", "right", "back", "front", "door", "back_left", "back_right"]
+ACCESSORIES = ["none", "hat", "cap", "glasses", "mask", "hair", "long_hair", "tie", "apron"]
+COLORS = ["red", "maroon", "pink", "orange", "mustard", "yellow", "olive", "green", "teal", "blue", "navy",
+          "purple", "brown", "tan", "beige", "white", "grey", "charcoal", "black"]
+SKINS = ["light", "medium", "dark", "clay"]
+
+KOKORO_FILES = {
+    "kokoro-v1.0.onnx": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx",
+    "voices-v1.0.bin": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
+}
+WORDS_PER_SECOND = 2.6
+
+
+# ================================================================= Claude replies
+
+def extract_json(reply):
+    """Pull the JSON object out of whatever Claude replied (code fences, text around it...)."""
+    text = (reply or "").strip()
+    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
+    candidates = [m.group(1)] if m else []
+    a, b = text.find("{"), text.rfind("}")
+    if a != -1 and b > a:
+        candidates.append(text[a:b + 1])
+    for c in candidates:
+        for attempt in (c, re.sub(r",\s*([}\]])", r"\1", c)):  # tolerate trailing commas
+            try:
+                return json.loads(attempt)
+            except json.JSONDecodeError:
+                continue
+    raise ValueError("Couldn't read Claude's reply. Copy Claude's whole answer (it should contain one block of "
+                     "JSON) and paste it again.")
+
+
+def slug(text, fallback="x"):
+    s = re.sub(r"[^a-z0-9]+", "_", str(text or "").lower()).strip("_")
+    return s[:24] or fallback
+
+
+def pick(value, allowed, default):
+    v = str(value or "").lower().strip().replace(" ", "_").replace("-", "_")
+    return v if v in allowed else default
+
+
+# ================================================================= history
+
+def load_history(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"ideas": []}
+
+
+def save_history(path, hist):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(hist, f, ensure_ascii=False, indent=1)
+
+
+# ================================================================= prompts
+
+def ideas_prompt(history, niche, count=5):
+    past = history.get("ideas", [])[-40:]
+    made = [i for i in past if i.get("decision") == "accepted"]
+    rejected = [i for i in past if i.get("decision") == "rejected"]
+
+    def lines(items):
+        return "\n".join(f"- {i.get('title')}: {i.get('logline')}" for i in items) or "- (none yet)"
+
+    return f"""You are the head writer of a YouTube Shorts channel: {niche}
+
+Each Short is a 45–60 second minimalist 3D animation, told by a narrator, that ends with a twist revealing the robber or murderer — someone viewers did NOT expect, but the twist is FAIR: the deciding clue was visible on screen earlier.
+
+Pitch {count} new story ideas.
+
+How the videos are made (your ideas must fit this):
+- Characters are faceless clay mannequins. No facial expressions and no lip-sync, so nobody speaks on camera; the narrator tells everything.
+- Characters can only: {", ".join(ACTIONS)}.
+- Sets (pick 1 or 2 per story): {", ".join(LOCATION_TYPES)}. Moods: {", ".join(MOODS)}.
+- Clue props available: {", ".join(PROP_TYPES)}.
+- 2 to 4 characters per story.
+- So the twist must be VISUAL: a prop, where something is placed, footprints, clothing, who stood where, a time on a clock or watch, something on a table.
+
+Rules:
+- Entirely fictional. No real people, real cases, real brands or real places.
+- Violence only implied (a fallen body, a chalk outline, an empty pedestal). No blood or gore.
+- The culprit must be one of the characters we meet, and the least suspicious one.
+- Mix crimes: thefts, heists, poisonings, disappearances, murders, frauds.
+- The hook (first line of narration) must grab attention in under 3 seconds.
+
+Ideas already made (don't repeat these or close variations):
+{lines(made)}
+
+Ideas I rejected (avoid anything similar):
+{lines(rejected)}
+
+Reply with ONLY this JSON in one code block:
+{{"ideas": [
+  {{"title": "short catchy title",
+    "logline": "one-sentence summary without the answer",
+    "hook": "the first line the narrator says",
+    "suspects": ["role 1", "role 2", "role 3"],
+    "culprit": "which suspect did it",
+    "key_clue": "the visual clue shown early",
+    "twist": "how the clue reveals the culprit, in one or two sentences",
+    "locations": ["museum"]}}
+]}}"""
+
+
+def script_prompt(idea, assets):
+    asset_lines = []
+    for folder, names in assets.items():
+        if names:
+            asset_lines.append(f"- {folder}: {', '.join(names)}")
+    asset_text = "\n".join(asset_lines) or "- (none — everything is built from simple shapes, that's fine)"
+    return f"""Write the full shot-by-shot script for this minimalist 3D crime-mystery YouTube Short.
+
+THE IDEA
+{json.dumps(idea, ensure_ascii=False, indent=1)}
+
+THE BUILDING BLOCKS (use only these exact words)
+- Location types: {", ".join(LOCATION_TYPES)}
+- Moods: {", ".join(MOODS)}  (alarm = pulsing red light, noir = one hard light and deep shadows)
+- Prop types: {", ".join(PROP_TYPES)}
+- Prop places: {", ".join(PROP_PLACES)}  (wall = hung on the back wall; pedestal only in museum)
+- Shot types: establishing (high slow move into the set), wide (whole set), closeup (macro on a prop),
+  character (medium shot of one person), reveal (slow push-in on one person, red rim light),
+  overhead (top-down on a prop or person), dolly (sideways track), lineup (suspects against a height wall,
+  their names shown), low (low angle on a person)
+- Character actions: {", ".join(ACTIONS)}
+  walk = enters from the door to their place; run = leaves through the door; turn = starts with their back to
+  us and turns around; lying = lies on the floor (a victim); fall = collapses during the shot; point/look/talk
+  aim at "target"
+- Character places: {", ".join(PLACES)}, or the id of a prop in that location (they stand next to it)
+- Character look: color and pants from [{", ".join(COLORS)}], skin from [{", ".join(SKINS)}],
+  accessory from [{", ".join(ACCESSORIES)}], build slim/average/broad, height 1.55–1.95.
+  Give every character a different color so viewers can tell them apart.
+
+MY OWN 3D MODELS (use these ids for characters or props when they fit; anything else is built from shapes)
+{asset_text}
+
+RULES
+1. 10–16 shots. All narration together 110–150 words, so the video is 45–60 seconds.
+2. Each shot has 0–25 words of narration. Short, punchy sentences, written to be heard.
+3. Shot 1 is the hook: the first sentence must make people stop scrolling.
+4. Introduce the suspects early (a lineup shot works well).
+5. PLANT the key clue in an early closeup WITHOUT highlight, so it's there but easy to miss.
+6. Near the end, return to that clue: same prop, "highlight": its id, "flashback": true.
+7. The last or second-to-last shot is a reveal of the culprit with "highlight": the culprit's id.
+8. End with a short, satisfying final line.
+9. "text" is optional big on-screen text, max 4 words (like "2:14 AM" or "3 SUSPECTS"). Use it 1–3 times.
+10. Fictional only; no real people, places or brands. Violence implied only, no gore.
+11. Every prop used in a shot must be listed in "props" with its location. Every character in a shot must be in "characters".
+
+Reply with ONLY this JSON in one code block:
+{{
+ "title": "Story title",
+ "youtube_title": "Upload title, max 60 characters, no spoilers",
+ "description": "2–3 line YouTube description, no spoilers",
+ "hashtags": ["#mystery", "#crime", "#shorts", "#3danimation", "#whodunit"],
+ "culprit": "character id",
+ "twist_explained": "one or two sentences",
+ "characters": [
+  {{"id": "guard", "name": "The night guard", "color": "navy", "pants": "charcoal", "skin": "medium",
+    "accessory": "cap", "build": "broad", "height": 1.85}}
+ ],
+ "locations": [{{"id": "gallery", "type": "museum", "mood": "alarm"}}],
+ "props": [{{"id": "keycard", "type": "keycard", "location": "gallery", "place": "table"}}],
+ "shots": [
+  {{"shot": "establishing", "location": "gallery", "narration": "At 2:14 a.m., the alarm went silent.", "text": "2:14 AM"}},
+  {{"shot": "closeup", "location": "gallery", "focus": "keycard", "narration": "..."}},
+  {{"shot": "lineup", "location": "gallery", "characters": [{{"id": "guard", "action": "nervous"}}], "narration": "..."}},
+  {{"shot": "wide", "location": "gallery", "characters": [{{"id": "guard", "action": "walk", "place": "left"}},
+     {{"id": "curator", "action": "point", "place": "right", "target": "guard"}}], "narration": "..."}},
+  {{"shot": "closeup", "location": "gallery", "focus": "keycard", "highlight": "keycard", "flashback": true, "narration": "..."}},
+  {{"shot": "reveal", "location": "gallery", "focus": "guard", "highlight": "guard",
+     "characters": [{{"id": "guard", "action": "turn", "place": "center"}}], "narration": "..."}}
+ ]
+}}"""
+
+
+# ================================================================= checking Claude's script
+
+def normalize_ideas(data):
+    ideas = data.get("ideas") if isinstance(data, dict) else data
+    if not isinstance(ideas, list) or not ideas:
+        raise ValueError("Claude's reply has no ideas in it. Paste the whole reply, or ask Claude again.")
+    out = []
+    for i, idea in enumerate(ideas[:10]):
+        if not isinstance(idea, dict) or not idea.get("title"):
+            continue
+        idea = {k: idea.get(k) for k in ("title", "logline", "hook", "suspects", "culprit", "key_clue", "twist",
+                                          "locations")}
+        idea["id"] = i + 1
+        out.append(idea)
+    if not out:
+        raise ValueError("Claude's reply has no usable ideas. Paste the whole reply, or ask Claude again.")
+    return out
+
+
+def normalize_script(data):
+    """Clean up Claude's script so Blender never gets anything it can't build. Returns (script, warnings)."""
+    if not isinstance(data, dict):
+        raise ValueError("That reply isn't a script. Paste Claude's whole answer.")
+    warnings = []
+    script = {
+        "title": str(data.get("title") or "Untitled mystery")[:80],
+        "youtube_title": str(data.get("youtube_title") or data.get("title") or "")[:100],
+        "description": str(data.get("description") or ""),
+        "hashtags": [h if str(h).startswith("#") else "#" + str(h) for h in (data.get("hashtags") or [])][:8],
+        "culprit": data.get("culprit"),
+        "twist_explained": data.get("twist_explained", ""),
+    }
+
+    chars, seen = [], set()
+    for c in (data.get("characters") or [])[:5]:
+        if not isinstance(c, dict):
+            continue
+        cid = slug(c.get("id") or c.get("name"), f"c{len(chars) + 1}")
+        if cid in seen:
+            continue
+        seen.add(cid)
+        try:
+            height = max(1.5, min(2.0, float(c.get("height", 1.75))))
+        except (TypeError, ValueError):
+            height = 1.75
+        chars.append({
+            "id": cid, "name": str(c.get("name") or cid.replace("_", " ").title())[:28],
+            "color": pick(c.get("color"), COLORS, COLORS[(len(chars) * 5) % len(COLORS)]),
+            "pants": pick(c.get("pants"), COLORS, "charcoal"),
+            "skin": pick(c.get("skin"), SKINS, "clay"),
+            "accessory": pick(c.get("accessory"), ACCESSORIES, "none"),
+            "build": pick(c.get("build"), ["slim", "average", "broad"], "average"),
+            "height": height, "asset": c.get("asset"),
+        })
+    char_ids = {c["id"] for c in chars}
+
+    locs, seen = [], set()
+    for l in (data.get("locations") or [])[:3]:
+        if not isinstance(l, dict):
+            continue
+        lid = slug(l.get("id") or l.get("type"), f"loc{len(locs) + 1}")
+        if lid in seen:
+            continue
+        seen.add(lid)
+        ltype = pick(l.get("type"), LOCATION_TYPES, "apartment")
+        if ltype != str(l.get("type", "")).lower():
+            warnings.append(f"Location type '{l.get('type')}' isn't available; using {ltype}.")
+        locs.append({"id": lid, "type": ltype, "mood": pick(l.get("mood"), MOODS, "night")})
+    if not locs:
+        locs = [{"id": "set", "type": "apartment", "mood": "night"}]
+        warnings.append("No location given; using an apartment at night.")
+    loc_ids = {l["id"] for l in locs}
+
+    props, seen = [], set()
+    for p in (data.get("props") or [])[:10]:
+        if not isinstance(p, dict):
+            continue
+        pid = slug(p.get("id") or p.get("type"), f"p{len(props) + 1}")
+        if pid in seen:
+            continue
+        seen.add(pid)
+        ptype = str(p.get("type") or pid).lower().strip().replace(" ", "_")
+        if ptype not in PROP_TYPES:
+            warnings.append(f"Prop type '{ptype}' has no built-in model: it shows as an evidence box unless you "
+                            f"add props/{pid}.glb to your assets folder.")
+        lid = slug(p.get("location")) if slug(p.get("location")) in loc_ids else locs[0]["id"]
+        props.append({"id": pid, "type": ptype, "location": lid,
+                      "place": pick(p.get("place"), PROP_PLACES, "table"), "asset": p.get("asset")})
+    prop_ids = {p["id"] for p in props}
+
+    shots = []
+    for i, s in enumerate((data.get("shots") or [])[:24]):
+        if not isinstance(s, dict):
+            continue
+        lid = slug(s.get("location"))
+        if lid not in loc_ids:
+            lid = shots[-1]["location"] if shots else locs[0]["id"]
+        apps = []
+        for a in (s.get("characters") or []):
+            if isinstance(a, str):
+                a = {"id": a}
+            if not isinstance(a, dict):
+                continue
+            cid = slug(a.get("id"))
+            if cid not in char_ids:
+                warnings.append(f"Shot {i + 1}: character '{a.get('id')}' isn't in the character list; skipped.")
+                continue
+            if any(x["id"] == cid for x in apps):
+                continue
+            place = slug(a.get("place")) if a.get("place") else "center"
+            if place not in PLACES and place not in prop_ids:
+                place = PLACES[len(apps) % 3] if len(apps) < 3 else "back"
+            target = slug(a.get("target")) if a.get("target") else None
+            apps.append({"id": cid, "action": pick(a.get("action"), ACTIONS, "idle"), "place": place,
+                         "target": target if target in char_ids | prop_ids else None})
+        # spread people who were given the same spot
+        used = set()
+        for a in apps:
+            if a["place"] in used and a["place"] in PLACES:
+                a["place"] = next((p for p in ("left", "right", "center", "back_left", "back_right", "back")
+                                   if p not in used), a["place"])
+            used.add(a["place"])
+        focus = slug(s.get("focus")) if s.get("focus") else None
+        if focus and focus not in prop_ids | char_ids:
+            focus = None
+        highlight = s.get("highlight")
+        highlight = [slug(h) for h in (highlight if isinstance(highlight, list) else [highlight]) if h]
+        highlight = [h for h in highlight if h in prop_ids | char_ids]
+        stype = pick(s.get("shot"), SHOT_TYPES, "wide")
+        if stype == "closeup" and not focus:
+            stype = "wide"
+        narration = re.sub(r"\s+", " ", str(s.get("narration") or "")).strip()
+        shots.append({
+            "shot": stype, "location": lid, "characters": apps, "focus": focus, "highlight": highlight,
+            "narration": narration, "text": str(s.get("text") or "").strip()[:32],
+            "flashback": bool(s.get("flashback")),
+        })
+    if len(shots) < 3:
+        raise ValueError("The script needs at least 3 shots. Ask Claude to write the full script and paste it again.")
+    script.update(characters=chars, locations=locs, props=props, shots=shots)
+
+    words = sum(len(s["narration"].split()) for s in shots)
+    script["words"] = words
+    if words < 80:
+        warnings.append(f"Only {words} words of narration: the video will be short (about {round(words / WORDS_PER_SECOND)} s).")
+    if words > 175:
+        warnings.append(f"{words} words of narration: the video will run past 60 seconds.")
+    return script, warnings
+
+
+def scan_assets(assets_dir):
+    out = {}
+    for folder in ("characters", "props", "music"):
+        d = os.path.join(assets_dir or "", folder)
+        names = []
+        if assets_dir and os.path.isdir(d):
+            for f in sorted(os.listdir(d)):
+                stem, ext = os.path.splitext(f)
+                if ext.lower() in (".glb", ".gltf", ".fbx", ".obj", ".blend", ".mp3", ".wav", ".m4a", ".ogg"):
+                    names.append(stem if folder != "music" else f)
+        out[folder] = names
+    return out
+
+
+def ensure_assets_folder(assets_dir):
+    if not assets_dir:
+        return
+    for sub in ("characters", "props", "music"):
+        os.makedirs(os.path.join(assets_dir, sub), exist_ok=True)
+    readme = os.path.join(assets_dir, "README.txt")
+    if not os.path.exists(readme):
+        with open(readme, "w", encoding="utf-8") as f:
+            f.write(
+                "Reel Studio 3D assets\n=====================\n\n"
+                "Everything here is optional. Anything missing is built from simple shapes.\n\n"
+                "characters/  Your own character models, named by the character id in the script,\n"
+                "             e.g. guard.glb or curator.fbx. Mixamo FBX files with an animation work.\n"
+                "props/       Prop models named by prop id or prop type, e.g. keycard.glb, painting.glb.\n"
+                "music/       Background music (mp3/wav/m4a/ogg). Put a mood word in the file name\n"
+                "             (tense, dark, mystery, sad, upbeat) and the best match is used.\n\n"
+                "Formats: .glb / .gltf / .fbx / .obj / .blend\n"
+                "Only use models and music you're allowed to use (e.g. CC0 from Poly Haven, or your own).\n")
+
+
+def asset_report(script, assets_dir):
+    have = scan_assets(assets_dir)
+    found, missing = [], []
+    for c in script["characters"]:
+        hit = next((n for n in have["characters"] if n.lower() in (c["id"], str(c.get("asset") or "").lower())), None)
+        (found if hit else missing).append(f"character '{c['id']}'" + (f" -> {hit}" if hit else " (mannequin)"))
+    for p in script["props"]:
+        keys = {p["id"], p["type"], str(p.get("asset") or "").lower()}
+        hit = next((n for n in have["props"] if n.lower() in keys), None)
+        (found if hit else missing).append(f"prop '{p['id']}'" + (f" -> {hit}" if hit else f" (built-in {p['type']})"))
+    return {"found": found, "builtin": missing, "music": have["music"]}
+
+
+# ================================================================= voice (Kokoro, local)
+
+def download(url, dest, label):
+    tmp = dest + ".part"
+    with urllib.request.urlopen(url, timeout=60) as r, open(tmp, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            f.write(chunk)
+            done += len(chunk)
+            progress("model", done / total * 100 if total else None, label)
+    os.replace(tmp, dest)
+
+
+def ensure_voice_model(models_dir):
+    d = os.path.join(models_dir, "kokoro")
+    os.makedirs(d, exist_ok=True)
+    for name, url in KOKORO_FILES.items():
+        path = os.path.join(d, name)
+        if not os.path.exists(path) or os.path.getsize(path) < 1_000_000:
+            download(url, path, f"Downloading the narrator voice ({name})")
+    return os.path.join(d, "kokoro-v1.0.onnx"), os.path.join(d, "voices-v1.0.bin")
+
+
+def load_voice(models_dir):
+    onnx, voices = ensure_voice_model(models_dir)
+    from kokoro_onnx import Kokoro
+    return Kokoro(onnx, voices)
+
+
+def speak(kokoro, text, voice, speed):
+    import numpy as np
+    lang = "en-gb" if voice.startswith("b") else "en-us"
+    samples, sr = kokoro.create(text, voice=voice, speed=speed, lang=lang)
+    samples = np.asarray(samples, dtype="float32")
+    # trim leading/trailing near-silence so shots cut tight
+    loud = np.where(np.abs(samples) > 0.01)[0]
+    if len(loud):
+        a = max(0, loud[0] - int(0.03 * sr))
+        b = min(len(samples), loud[-1] + int(0.08 * sr))
+        samples = samples[a:b]
+    return samples, sr
+
+
+def write_wav(path, samples, sr):
+    import numpy as np
+    pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2")
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(pcm.tobytes())
+
+
+# ================================================================= word timings for captions
+
+def proportional_words(text, start, end):
+    words = text.split()
+    if not words:
+        return []
+    weights = [len(re.sub(r"\W", "", w)) + 2 for w in words]
+    total = sum(weights)
+    out, t = [], start
+    for w, wt in zip(words, weights):
+        d = (end - start) * wt / total
+        out.append({"text": w, "start": t, "end": t + d * 0.92})
+        t += d
+    return out
+
+
+def norm_word(w):
+    return re.sub(r"[^a-z0-9']", "", w.lower())
+
+
+def align_with_whisper(wav_path, script_words, models_dir, model_name):
+    """Use Whisper's word timings, but keep the script's exact words (so names are spelled right)."""
+    try:
+        from faster_whisper import WhisperModel
+        model = WhisperModel(model_name, device="cpu", compute_type="int8", download_root=models_dir)
+        segs, _ = model.transcribe(wav_path, word_timestamps=True, language="en", vad_filter=False)
+        heard = [{"text": w.word.strip(), "start": float(w.start), "end": float(w.end)}
+                 for s in segs for w in (s.words or [])]
+    except Exception as e:
+        log(f"Whisper alignment skipped: {e}")
+        return script_words
+    if not heard:
+        return script_words
+    a = [norm_word(w["text"]) for w in script_words]
+    b = [norm_word(w["text"]) for w in heard]
+    sm = difflib.SequenceMatcher(a=a, b=b, autojunk=False)
+    out = [dict(w) for w in script_words]
+    for block in sm.get_matching_blocks():
+        for k in range(block.size):
+            out[block.a + k]["start"] = heard[block.b + k]["start"]
+            out[block.a + k]["end"] = heard[block.b + k]["end"]
+    # keep times increasing
+    for i in range(1, len(out)):
+        if out[i]["start"] < out[i - 1]["start"]:
+            out[i]["start"] = out[i - 1]["end"]
+            out[i]["end"] = max(out[i]["end"], out[i]["start"] + 0.08)
+    return out
+
+
+# ================================================================= timeline
+
+LEAD = 0.15        # silence before each shot's line
+TAIL = 0.35        # breath after each line
+MIN_SHOT = 1.8
+LAST_HOLD = 1.4
+
+
+def build_timeline(script, durations):
+    """durations[i] = seconds of narration audio for shot i. Returns shots with frame ranges."""
+    t = 0.0
+    timed = []
+    for i, shot in enumerate(script["shots"]):
+        d = durations[i]
+        length = max(MIN_SHOT, LEAD + d + TAIL) if d > 0 else MIN_SHOT
+        if i == len(script["shots"]) - 1:
+            length += LAST_HOLD
+        start_f = int(round(t * FPS)) + 1
+        end_f = int(round((t + length) * FPS))
+        timed.append(dict(shot, start=t, audio_at=t + LEAD, duration=length, start_frame=start_f, end_frame=end_f))
+        t += length
+    return timed, t
+
+
+# ================================================================= Blender
+
+def run_blender(blender, plan_path, out_dir, mode, assets_dir):
+    if not blender or not os.path.exists(blender):
+        raise RuntimeError("Blender wasn't found. In 3D Stories settings, press 'Find Blender' or choose "
+                           "blender.exe (Blender 4.2 or newer).")
+    cmd = [blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", BLENDER_SCRIPT, "--",
+           "--plan", plan_path, "--out", out_dir, "--mode", mode, "--assets", assets_dir or ""]
+    log("Running: " + " ".join(cmd))
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         encoding="utf-8", errors="replace", bufsize=1)
+    result, error, tail = None, None, []
+
+    import threading
+
+    def read_err():
+        for line in p.stderr:
+            line = line.rstrip()
+            if line:
+                tail.append(line)
+                del tail[:-40]
+                log(line)
+
+    th = threading.Thread(target=read_err, daemon=True)
+    th.start()
+    for line in p.stdout:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if msg.get("type") == "progress":
+            pct = msg.get("pct") if msg.get("step") in ("render", "preview") else None
+            progress("blender", pct, msg.get("message", ""))
+        elif msg.get("type") == "done":
+            result = msg
+        elif msg.get("type") == "error":
+            error = msg.get("message")
+    code = p.wait()
+    th.join(timeout=2)
+    if result is None or code != 0:
+        detail = error or "\n".join(tail[-12:])
+        raise RuntimeError("Blender couldn't render the story.\n" + detail)
+    return result
+
+
+# ================================================================= captions + final video
+
+def story_ass(words, timed, settings):
+    cap = dict(settings)
+    cap.setdefault("marginV", 520)
+    ass = build_ass(words, cap)
+    title_font = settings.get("storyTitleFont") or "Georgia"
+    style = (f"Style: Title,{title_font},104,&H00F2EDE3,&H00F2EDE3,&H00000000,&H64000000,-1,0,0,0,100,100,2,0,1,"
+             f"5,2,8,80,80,300,1\n")
+    ass = ass.replace("\n[Events]", style + "\n[Events]", 1) if "Style: Title" not in ass else ass
+    lines = []
+    for s in timed:
+        if s.get("text"):
+            a, b = s["start"] + 0.1, s["start"] + s["duration"] - 0.1
+            txt = s["text"].upper().replace("{", "(").replace("}", ")")
+            lines.append(f"Dialogue: 1,{ass_time(a)},{ass_time(b)},Title,,0,0,0,,{{\\fad(180,180)}}{txt}")
+    return ass + "\n".join(lines) + ("\n" if lines else "")
+
+
+def choose_music(assets_dir, script):
+    folder = os.path.join(assets_dir or "", "music")
+    if not assets_dir or not os.path.isdir(folder):
+        return None
+    files = [f for f in sorted(os.listdir(folder)) if f.lower().endswith((".mp3", ".wav", ".m4a", ".ogg", ".flac"))]
+    if not files:
+        return None
+    moods = {l["mood"] for l in script["locations"]}
+    prefs = ["mystery", "tense", "dark", "suspense", "noir", "crime"] + list(moods)
+    for p in prefs:
+        for f in files:
+            if p in f.lower():
+                return os.path.join(folder, f)
+    return os.path.join(folder, files[0])
+
+
+def compose(ffmpeg, work, frames_pattern, narration_wav, music, ass_name, timed, total, out_path, settings):
+    vf = [f"scale={W}:{H}:flags=lanczos"]
+    for s in timed:
+        if s.get("flashback"):
+            a, b = s["start"], s["start"] + s["duration"]
+            vf.append(f"hue=s=0:enable='between(t,{a:.2f},{b:.2f})'")
+            vf.append(f"curves=preset=lighter:enable='between(t,{a:.2f},{b:.2f})'")
+    vf.append("vignette=angle=PI/5")
+    if settings.get("storyGrain", False):  # off by default: grain makes files huge
+        vf.append("noise=alls=5:allf=t")
+    if ass_name:
+        vf.append(f"subtitles={ass_name}")
+    vf.append("format=yuv420p")
+    graph = f"[0:v]{','.join(vf)}[v];"
+    cmd = [get_ffmpeg() if not ffmpeg else ffmpeg, "-hide_banner", "-y",
+           "-framerate", str(FPS), "-i", frames_pattern, "-i", narration_wav]
+    if music:
+        cmd += ["-stream_loop", "-1", "-i", music]
+        vol = float(settings.get("musicVolume", 0.22))
+        fade_at = max(0.0, total - 1.5)
+        graph += (f"[1:a]aresample=48000,asplit=2[n1][n2];"
+                  f"[2:a]aresample=48000,volume={vol},afade=t=in:d=0.8,afade=t=out:st={fade_at:.2f}:d=1.5[m];"
+                  f"[m][n1]sidechaincompress=threshold=0.02:ratio=8:attack=15:release=400[md];"
+                  f"[n2][md]amix=inputs=2:duration=first:dropout_transition=0[a]")
+    else:
+        graph += "[1:a]aresample=48000[a]"
+    cmd += ["-filter_complex", graph, "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
+            "-r", str(FPS), "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+            "-progress", "pipe:1", "-nostats", os.path.abspath(out_path)]
+    err_path = os.path.join(work, "ffmpeg_errors.txt")
+    with open(err_path, "w", encoding="utf-8", errors="replace") as err:
+        p = subprocess.Popen(cmd, cwd=work, stdout=subprocess.PIPE, stderr=err, text=True,
+                             encoding="utf-8", errors="replace")
+        for line in p.stdout:
+            m = re.match(r"out_time_(?:us|ms)=(\d+)", line.strip())
+            if m and total:
+                progress("finish", int(m.group(1)) / 1e6 / total * 100, "Adding voice, music and captions")
+        code = p.wait()
+    if code != 0:
+        with open(err_path, encoding="utf-8", errors="replace") as f:
+            raise RuntimeError("FFmpeg couldn't finish the video.\n" + f.read()[-1500:])
+
+
+# ================================================================= commands
+
+def read_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def cmd_ideas_prompt(a):
+    hist = load_history(a.history)
+    emit("done", prompt=ideas_prompt(hist, a.niche or DEFAULT_NICHE))
+
+
+DEFAULT_NICHE = ("short 3D-animated crime mysteries where the narrator walks viewers through a robbery or "
+                 "murder and the last seconds reveal a culprit nobody expected.")
+
+
+def cmd_parse_ideas(a):
+    try:
+        ideas = normalize_ideas(extract_json(read_text(a.reply_file)))
+    except ValueError as e:
+        emit("error", message=str(e), retry=True)
+        sys.exit(2)
+    emit("done", ideas=ideas)
+
+
+def cmd_record(a):
+    hist = load_history(a.history)
+    idea = json.loads(a.idea)
+    hist.setdefault("ideas", []).append({"title": idea.get("title"), "logline": idea.get("logline"),
+                                         "decision": a.decision, "at": dt.datetime.now().isoformat(timespec="seconds")})
+    save_history(a.history, hist)
+    emit("done", count=len(hist["ideas"]))
+
+
+def cmd_script_prompt(a):
+    ensure_assets_folder(a.assets_dir)
+    idea = json.loads(read_text(a.idea_file))
+    emit("done", prompt=script_prompt(idea, scan_assets(a.assets_dir)))
+
+
+def cmd_parse_script(a):
+    try:
+        script, warnings = normalize_script(extract_json(read_text(a.reply_file)))
+    except ValueError as e:
+        emit("error", message=str(e), retry=True)
+        sys.exit(2)
+    with open(a.out_file, "w", encoding="utf-8") as f:
+        json.dump(script, f, ensure_ascii=False, indent=1)
+    secs = sum(max(MIN_SHOT, LEAD + len(s["narration"].split()) / WORDS_PER_SECOND + TAIL) for s in script["shots"])
+    emit("done", script=script, warnings=warnings, scriptFile=a.out_file,
+         report={"shots": len(script["shots"]), "words": script["words"], "seconds": round(secs + LAST_HOLD),
+                 "assets": asset_report(script, a.assets_dir)})
+
+
+def cmd_voice_setup(a):
+    ensure_voice_model(a.models_dir)
+    emit("done", message="Voice ready")
+
+
+def cmd_make(a):
+    settings = json.loads(a.settings or "{}")
+    with open(a.script_file, encoding="utf-8") as f:
+        script = json.load(f)
+    script, _ = normalize_script(script)
+    os.makedirs(a.work_dir, exist_ok=True)
+    mode = a.mode
+
+    # 1. voice ------------------------------------------------------------
+    shots = script["shots"]
+    if mode == "preview":
+        durations = [len(s["narration"].split()) / WORDS_PER_SECOND for s in shots]
+    else:
+        import numpy as np
+        progress("voice", 0, "Loading the narrator voice")
+        kokoro = load_voice(a.models_dir)
+        voice = settings.get("storyVoice") or "am_michael"
+        speed = float(settings.get("storySpeed") or 1.05)
+        clips, durations, sr = [], [], 24000
+        for i, s in enumerate(shots):
+            if s["narration"]:
+                samples, sr = speak(kokoro, s["narration"], voice, speed)
+            else:
+                samples = np.zeros(0, dtype="float32")
+            clips.append(samples)
+            durations.append(len(samples) / sr)
+            progress("voice", (i + 1) / len(shots) * 100, f"Recording line {i + 1} of {len(shots)}")
+
+    timed, total = build_timeline(script, durations)
+
+    # 2. Blender ----------------------------------------------------------
+    plan = dict(script, shots=timed, total_frames=int(round(total * FPS)),
+                samples=int(settings.get("storySamples", 48)),
+                resolution_percent=settings.get("storyTestPercent"), samples_override=settings.get("storyTestSamples"))
+    plan_path = os.path.join(a.work_dir, "plan.json")
+    with open(plan_path, "w", encoding="utf-8") as f:
+        json.dump(plan, f, ensure_ascii=False, indent=1)
+
+    if mode == "preview":
+        out = os.path.join(a.work_dir, "stills")
+        shutil.rmtree(out, ignore_errors=True)
+        progress("blender", None, "Building the 3D scene")
+        res = run_blender(a.blender, plan_path, out, "preview", a.assets_dir)
+        emit("done", preview=True, stills=res.get("stills", []), title=script["title"],
+             shots=[s["narration"] for s in timed], seconds=round(total))
+        return
+
+    # narration track on the timeline
+    import numpy as np
+    track = np.zeros(int((total + 0.5) * sr), dtype="float32")
+    for s, samples in zip(timed, clips):
+        at = int(s["audio_at"] * sr)
+        track[at:at + len(samples)] += samples[:max(0, len(track) - at)]
+    wav = os.path.join(a.work_dir, "narration.wav")
+    write_wav(wav, track, sr)
+
+    frames_dir = os.path.join(a.work_dir, "frames")
+    shutil.rmtree(frames_dir, ignore_errors=True)
+    progress("blender", None, "Building the 3D scene")
+    run_blender(a.blender, plan_path, frames_dir, "draft" if mode == "draft" else "final", a.assets_dir)
+
+    # 3. captions + finish -----------------------------------------------
+    progress("finish", None, "Timing the captions")
+    words = []
+    for s, d in zip(timed, durations):
+        if s["narration"]:
+            words += proportional_words(s["narration"], s["audio_at"], s["audio_at"] + d)
+    if words and settings.get("storyAlign", True):
+        words = align_with_whisper(wav, words, a.models_dir, settings.get("model", "small"))
+    ass_name = None
+    if settings.get("captions", True) and words:
+        ass_name = "story.ass"
+        with open(os.path.join(a.work_dir, ass_name), "w", encoding="utf-8") as f:
+            f.write(story_ass(words, timed, settings))
+
+    date = dt.date.today().isoformat()
+    base = os.path.join(a.out_dir, "3D Stories")
+    folder = unique_path(base, f"{date}_{safe_name(script['title'])}", "")
+    os.makedirs(folder, exist_ok=True)
+    out_path = os.path.join(folder, safe_name(script["title"]) + ".mp4")
+    music = choose_music(a.assets_dir, script) if settings.get("storyMusic", True) else None
+    compose(None, a.work_dir, os.path.join(frames_dir, "f_%04d.png"), wav, music, ass_name, timed, total,
+            out_path, settings)
+
+    with open(os.path.join(folder, "upload_info.txt"), "w", encoding="utf-8") as f:
+        f.write(f"TITLE\n{script['youtube_title'] or script['title']}\n\n"
+                f"DESCRIPTION\n{script['description']}\n\n{' '.join(script['hashtags'])}\n\n"
+                f"----\nStory: {script['title']}\nCulprit: {script.get('culprit')}\n"
+                f"Twist: {script.get('twist_explained')}\nLength: {round(total)} s"
+                + (f"\nMusic: {os.path.basename(music)}" if music else "") + "\n\nNARRATION\n"
+                + "\n".join(f"{i + 1:02d}. [{s['shot']}] {s['narration']}" for i, s in enumerate(timed)) + "\n")
+    with open(os.path.join(folder, "script.json"), "w", encoding="utf-8") as f:
+        json.dump(script, f, ensure_ascii=False, indent=1)
+
+    progress("finish", 100, "Saved")
+    if not settings.get("keepWorkFiles"):
+        shutil.rmtree(a.work_dir, ignore_errors=True)
+    emit("done", file=out_path, files=[out_path], folder=folder, count=1, title=script["title"])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("ideas-prompt")
+    s.add_argument("--history", required=True)
+    s.add_argument("--niche", default="")
+    s = sub.add_parser("parse-ideas")
+    s.add_argument("--reply-file", required=True)
+    s = sub.add_parser("record")
+    s.add_argument("--history", required=True)
+    s.add_argument("--idea", required=True)
+    s.add_argument("--decision", choices=["accepted", "rejected"], required=True)
+    s = sub.add_parser("script-prompt")
+    s.add_argument("--idea-file", required=True)
+    s.add_argument("--assets-dir", default="")
+    s = sub.add_parser("parse-script")
+    s.add_argument("--reply-file", required=True)
+    s.add_argument("--out-file", required=True)
+    s.add_argument("--assets-dir", default="")
+    s = sub.add_parser("voice-setup")
+    s.add_argument("--models-dir", required=True)
+    s = sub.add_parser("make")
+    s.add_argument("--script-file", required=True)
+    s.add_argument("--work-dir", required=True)
+    s.add_argument("--out-dir", required=True)
+    s.add_argument("--models-dir", required=True)
+    s.add_argument("--assets-dir", default="")
+    s.add_argument("--blender", default="")
+    s.add_argument("--settings", default="{}")
+    s.add_argument("--mode", choices=["preview", "draft", "final"], default="final")
+    a = ap.parse_args()
+    handlers = {"ideas-prompt": cmd_ideas_prompt, "parse-ideas": cmd_parse_ideas, "record": cmd_record,
+                "script-prompt": cmd_script_prompt, "parse-script": cmd_parse_script,
+                "voice-setup": cmd_voice_setup, "make": cmd_make}
+    try:
+        handlers[a.command](a)
+    except SystemExit:
+        raise
+    except Exception as e:
+        log(traceback.format_exc())
+        emit("error", message=str(e))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

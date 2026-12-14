@@ -1,0 +1,1374 @@
+"""
+Reel Studio - 3D story builder (runs INSIDE Blender).
+
+    blender -b --factory-startup -P build_story.py -- --plan plan.json --out OUT_DIR --mode final
+
+Reads a plan made by engine/story.py (the script Claude wrote, plus the exact
+frame range of every shot) and builds one Blender scene:
+
+  * every location is a small minimalist set, placed far apart on the X axis
+  * characters are faceless mannequins (or the user's own models from the assets folder)
+  * props are simple clay shapes (or the user's own models)
+  * every shot gets its own animated camera, switched by timeline markers
+  * clues can glow with a red outline during the shots that point at them
+
+Modes:  final / draft -> PNG frames in OUT_DIR/frames
+        preview       -> one PNG still per shot in OUT_DIR/stills
+
+Progress goes to stdout as one JSON object per line, like the rest of the engine.
+"""
+
+import argparse
+import json
+import math
+import os
+import random
+import sys
+import time
+
+import bpy  # bpy first: in the standalone bpy module, bmesh only exists after it
+import bmesh
+from mathutils import Vector
+
+FPS = 30
+SPACING = 60.0          # metres between sets on the X axis
+OFFSCREEN = Vector((0, 0, -200))
+
+
+# ----------------------------------------------------------------- messaging
+
+def emit(kind, **data):
+    data["type"] = kind
+    sys.stdout.write(json.dumps(data, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def progress(step, pct=None, message=""):
+    emit("progress", step=step, pct=None if pct is None else round(max(0, min(100, pct)), 1), message=message)
+
+
+def warn(msg):
+    sys.stderr.write("[story] " + str(msg) + "\n")
+    sys.stderr.flush()
+
+
+# ----------------------------------------------------------------- colours + materials
+
+NAMED_COLORS = {
+    "red": "#a8322d", "maroon": "#5e1d22", "pink": "#c97a8a", "orange": "#c8662e",
+    "mustard": "#c59a2c", "yellow": "#d9b43a", "olive": "#6b6b35", "green": "#3f6b46",
+    "teal": "#2f6b6b", "blue": "#3561a0", "navy": "#1f2d4d", "purple": "#5b3f7a",
+    "brown": "#5b3d2a", "tan": "#b08d63", "beige": "#c9b79a", "white": "#e8e4dc",
+    "grey": "#7c7d80", "gray": "#7c7d80", "charcoal": "#2e2f33", "black": "#18181b",
+}
+SKIN = {"light": "#d8b99a", "medium": "#b48a66", "dark": "#6e4a33", "clay": "#c9b8a3"}
+ACCENT = "#d0262d"
+
+
+def hex_rgb(value, fallback="#7c7d80"):
+    v = (value or "").strip().lower()
+    v = NAMED_COLORS.get(v, v)
+    if not (v.startswith("#") and len(v) == 7):
+        v = fallback
+    try:
+        rgb = tuple(int(v[i:i + 2], 16) / 255 for i in (1, 3, 5))
+    except ValueError:
+        rgb = tuple(int(fallback[i:i + 2], 16) / 255 for i in (1, 3, 5))
+    # sRGB -> linear
+    return tuple(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb)
+
+
+def _input(node, *names):
+    for n in names:
+        if n in node.inputs:
+            return node.inputs[n]
+    return None
+
+
+_MATS = {}
+
+
+def material(name, color, rough=0.6, metal=0.0, emission=None, strength=0.0, transmission=0.0):
+    key = (name, color, rough, metal, emission, strength, transmission)
+    if key in _MATS:
+        return _MATS[key]
+    m = bpy.data.materials.new(name)
+    try:
+        m.use_nodes = True
+    except Exception:
+        pass
+    nt = m.node_tree
+    bsdf = nt.nodes.get("Principled BSDF")
+    if bsdf is None:
+        bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+        out = nt.nodes.get("Material Output") or nt.nodes.new("ShaderNodeOutputMaterial")
+        nt.links.new(bsdf.outputs[0], out.inputs["Surface"])
+    bsdf.inputs["Base Color"].default_value = (*hex_rgb(color), 1.0)
+    bsdf.inputs["Roughness"].default_value = rough
+    bsdf.inputs["Metallic"].default_value = metal
+    if emission:
+        inp = _input(bsdf, "Emission Color", "Emission")
+        if inp:
+            inp.default_value = (*hex_rgb(emission), 1.0)
+        inp = _input(bsdf, "Emission Strength")
+        if inp:
+            inp.default_value = strength
+    if transmission:  # glassy look without real transmission (keeps renders clean and fast)
+        bsdf.inputs["Roughness"].default_value = min(rough, 0.08)
+        inp = _input(bsdf, "Specular IOR Level", "Specular")
+        if inp:
+            inp.default_value = 0.9
+    m.diffuse_color = (*hex_rgb(color), 1.0)
+    _MATS[key] = m
+    return m
+
+
+def outline_material():
+    if "Outline" in bpy.data.materials:
+        return bpy.data.materials["Outline"]
+    m = material("Outline", "#000000", rough=1.0, emission=ACCENT, strength=6.0)
+    try:
+        m.use_backface_culling = True
+    except Exception:
+        pass
+    return m
+
+
+# ----------------------------------------------------------------- geometry helpers
+
+def collection():
+    return bpy.context.scene.collection
+
+
+def empty(name, loc=(0, 0, 0), parent=None):
+    o = bpy.data.objects.new(name, None)
+    o.empty_display_size = 0.2
+    collection().objects.link(o)
+    o.location = loc
+    if parent:
+        o.parent = parent
+    return o
+
+
+def mesh(name, kind, size, loc=(0, 0, 0), rot=(0, 0, 0), mat=None, parent=None, bevel=0.0, segments=24):
+    sx, sy, sz = size
+    me = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    if kind == "box":
+        bmesh.ops.create_cube(bm, size=1.0)
+    elif kind in ("cyl", "cone"):
+        bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=segments,
+                              radius1=0.5, radius2=0.5 if kind == "cyl" else 0.0, depth=1.0)
+    elif kind == "sphere":
+        bmesh.ops.create_uvsphere(bm, u_segments=segments, v_segments=max(8, segments // 2), radius=0.5)
+    elif kind == "ico":
+        bmesh.ops.create_icosphere(bm, subdivisions=1, radius=0.5)
+    elif kind == "torus":
+        ring, tube = 0.5, 0.12
+        verts = []
+        n1, n2 = segments, 10
+        for i in range(n1):
+            a = 2 * math.pi * i / n1
+            row = []
+            for j in range(n2):
+                b = 2 * math.pi * j / n2
+                r = ring + tube * math.cos(b)
+                row.append(bm.verts.new((r * math.cos(a), r * math.sin(a), tube * math.sin(b))))
+            verts.append(row)
+        for i in range(n1):
+            for j in range(n2):
+                bm.faces.new((verts[i][j], verts[(i + 1) % n1][j], verts[(i + 1) % n1][(j + 1) % n2],
+                              verts[i][(j + 1) % n2]))
+    for v in bm.verts:
+        v.co = Vector((v.co.x * sx, v.co.y * sy, v.co.z * sz))
+    bm.normal_update()
+    bm.to_mesh(me)
+    bm.free()
+    if kind in ("sphere", "torus", "ico") or kind in ("cyl", "cone"):
+        for p in me.polygons:
+            p.use_smooth = kind != "ico" and (kind in ("sphere", "torus") or abs(p.normal.z) < 0.5)
+    o = bpy.data.objects.new(name, me)
+    collection().objects.link(o)
+    o.location = loc
+    o.rotation_euler = rot
+    if mat:
+        me.materials.append(mat)
+    if parent:
+        o.parent = parent
+    if bevel > 0:
+        b = o.modifiers.new("Bevel", "BEVEL")
+        b.width = bevel
+        b.segments = 3
+        try:
+            b.limit_method = "ANGLE"
+        except Exception:
+            pass
+    return o
+
+
+def text(name, body, loc, size=0.2, mat=None, rot=(math.radians(90), 0, 0), parent=None):
+    cu = bpy.data.curves.new(name, "FONT")
+    cu.body = body
+    cu.size = size
+    cu.extrude = 0.01
+    cu.align_x = "CENTER"
+    cu.align_y = "CENTER"
+    o = bpy.data.objects.new(name, cu)
+    collection().objects.link(o)
+    o.location = loc
+    o.rotation_euler = rot
+    if mat:
+        cu.materials.append(mat)
+    if parent:
+        o.parent = parent
+    return o
+
+
+def world_pos(obj):
+    bpy.context.view_layer.update()
+    return obj.matrix_world.translation.copy()
+
+
+# ----------------------------------------------------------------- keyframes
+
+def set_interp(kind):
+    try:
+        bpy.context.preferences.edit.keyframe_new_interpolation_type = kind
+    except Exception:
+        pass
+
+
+def key(obj, path, frame, constant=False):
+    """Keyframe the current value of obj.<path>; constant=True makes it jump instead of blend."""
+    if constant:
+        set_interp("CONSTANT")
+    try:
+        obj.keyframe_insert(data_path=path, frame=frame)
+    finally:
+        if constant:
+            set_interp("BEZIER")
+
+
+# ----------------------------------------------------------------- user assets
+
+ASSET_EXTS = (".glb", ".gltf", ".fbx", ".obj", ".blend")
+
+
+def find_asset(assets_dir, folder, *names):
+    if not assets_dir:
+        return None
+    base = os.path.join(assets_dir, folder)
+    if not os.path.isdir(base):
+        return None
+    files = {f.lower(): os.path.join(base, f) for f in os.listdir(base)}
+    for n in names:
+        if not n:
+            continue
+        n = str(n).lower().strip().replace(" ", "_")
+        for ext in ASSET_EXTS:
+            if n + ext in files:
+                return files[n + ext]
+    return None
+
+
+def import_asset(path, name, target_size, axis="max"):
+    """Import a model file, put it under one empty, scale it to target_size, feet on the floor."""
+    before = set(bpy.data.objects)
+    ext = os.path.splitext(path)[1].lower()
+    try:
+        if ext in (".glb", ".gltf"):
+            bpy.ops.import_scene.gltf(filepath=path)
+        elif ext == ".fbx":
+            bpy.ops.import_scene.fbx(filepath=path)
+        elif ext == ".obj":
+            bpy.ops.wm.obj_import(filepath=path)
+        elif ext == ".blend":
+            with bpy.data.libraries.load(path, link=False) as (src, dst):
+                dst.objects = list(src.objects)
+            for o in dst.objects:
+                if o is not None and o.name not in collection().objects:
+                    collection().objects.link(o)
+    except Exception as e:
+        warn(f"Could not import {path}: {e}")
+        return None
+    new = [o for o in bpy.data.objects if o not in before]
+    if not new:
+        return None
+    root = empty(name)
+    for o in new:
+        if o.parent is None:
+            o.parent = root
+    bpy.context.view_layer.update()
+    lo = Vector((1e9, 1e9, 1e9))
+    hi = Vector((-1e9, -1e9, -1e9))
+    for o in new:
+        if o.type != "MESH":
+            continue
+        for c in o.bound_box:
+            w = o.matrix_world @ Vector(c)
+            lo = Vector((min(lo.x, w.x), min(lo.y, w.y), min(lo.z, w.z)))
+            hi = Vector((max(hi.x, w.x), max(hi.y, w.y), max(hi.z, w.z)))
+    if lo.x > hi.x:
+        return root
+    dims = hi - lo
+    ref = dims.z if axis == "height" else max(dims)
+    s = target_size / ref if ref > 1e-6 else 1.0
+    centre = (lo + hi) / 2
+    for o in new:
+        if o.parent is root:
+            o.location = (o.location - Vector((centre.x, centre.y, lo.z))) * s
+            o.scale = o.scale * s
+    root["imported_meshes"] = [o.name for o in new if o.type == "MESH"]
+    # play the first animation that came with it (e.g. a Mixamo FBX)
+    for o in new:
+        if o.type == "ARMATURE" and o.animation_data and o.animation_data.action:
+            o.animation_data.action.use_cyclic = True if hasattr(o.animation_data.action, "use_cyclic") else None
+    return root
+
+
+# ----------------------------------------------------------------- outline (clue highlight)
+
+def add_outline(obj_list, shots_on, thickness=0.018):
+    """Red glowing outline (inverted hull) that only shows during the given frame ranges."""
+    omat = outline_material()
+    for o in obj_list:
+        if o.type not in ("MESH", "FONT"):
+            continue
+        mats = o.data.materials
+        offset = len(mats)
+        mats.append(omat)
+        mod = o.modifiers.new("Outline", "SOLIDIFY")
+        mod.use_flip_normals = True
+        mod.offset = 1.0
+        mod.material_offset = offset
+        try:
+            mod.use_rim = False
+        except Exception:
+            pass
+        path = 'modifiers["Outline"].thickness'
+        mod.thickness = 0.0
+        key(o, path, 1, constant=True)
+        for (a, b) in shots_on:
+            mod.thickness = thickness
+            key(o, path, a, constant=True)
+            mod.thickness = 0.0
+            key(o, path, b + 1, constant=True)
+
+
+def mesh_children(root):
+    out = []
+    stack = [root]
+    while stack:
+        o = stack.pop()
+        if o.type in ("MESH", "FONT"):
+            out.append(o)
+        stack.extend(o.children)
+    return out
+
+
+# ----------------------------------------------------------------- sets (locations)
+
+PALETTES = {
+    "apartment": dict(floor="#5a4636", wall="#8a8073", trim="#3a332c", accent="#6b3b32"),
+    "office":    dict(floor="#3b3e44", wall="#7d8580", trim="#2a2c30", accent="#3d5a73"),
+    "museum":    dict(floor="#b9b2a6", wall="#4a3f45", trim="#2a2428", accent="#8a6d3b"),
+    "alley":     dict(floor="#2b2c2e", wall="#5a3a33", trim="#1d1d1f", accent="#4a5a3a"),
+    "study":     dict(floor="#4a3426", wall="#3f4a3c", trim="#2a2019", accent="#7a2e2a"),
+    "vault":     dict(floor="#3a3c40", wall="#55595f", trim="#2a2c30", accent="#a08a55"),
+    "kitchen":   dict(floor="#c9c2b6", wall="#8fa39a", trim="#4a4a46", accent="#c06a3a"),
+    "lineup":    dict(floor="#202124", wall="#3a3d42", trim="#e8e4dc", accent=ACCENT),
+}
+LOCATION_TYPES = list(PALETTES)
+
+PLACES = {
+    "left": (-1.8, 3.2), "center": (0.0, 3.6), "right": (1.8, 3.2),
+    "back": (0.0, 5.6), "front": (0.0, 1.9), "door": (-3.3, 2.4),
+    "back_left": (-2.2, 5.4), "back_right": (2.2, 5.4),
+}
+
+W, D, H = 8.0, 7.0, 3.2   # room width, depth, wall height
+
+
+class Location:
+    def __init__(self, lid, ltype, mood, origin):
+        self.id = lid
+        self.type = ltype if ltype in PALETTES else "apartment"
+        self.mood = mood
+        self.origin = Vector(origin)
+        self.root = empty(f"SET_{lid}", origin)
+        self.slots = {}     # name -> (x, y, z) local surface points for props
+        self.chair = None   # (x, y, facing angle)
+        self.slot_use = {}
+
+    def p(self, x, y, z=0.0):
+        return self.origin + Vector((x, y, z))
+
+    def slot(self, name):
+        name = (name or "").lower()
+        for cand in (name, {"desk": "table", "counter": "table", "pedestal": "table",
+                            "shelf": "table", "hand": "table"}.get(name, "table"), "table", "floor"):
+            if cand in self.slots:
+                n = self.slot_use.get(cand, 0)
+                self.slot_use[cand] = n + 1
+                x, y, z = self.slots[cand]
+                dx = (0, 0.38, -0.38, 0.76, -0.76)[n % 5]
+                return Vector((x + dx, y, z)), cand
+        return Vector((0, 3.0, 0)), "floor"
+
+
+def build_room(loc, pal, back=True, left=True, right=True, door=True):
+    r = loc.root
+    floor = material(f"{loc.id}_floor", pal["floor"], rough=0.55)
+    wall = material(f"{loc.id}_wall", pal["wall"], rough=0.85)
+    trim = material(f"{loc.id}_trim", pal["trim"], rough=0.5)
+    mesh("floor", "box", (W + 6, D + 8, 0.1), (0, D / 2 - 1, -0.05), mat=floor, parent=r)
+    if back:
+        mesh("wall_back", "box", (W, 0.2, H), (0, D + 0.1, H / 2), mat=wall, parent=r)
+        mesh("base_back", "box", (W, 0.05, 0.12), (0, D - 0.02, 0.06), mat=trim, parent=r)
+    if left:
+        mesh("wall_left", "box", (0.2, D + 2, H), (-W / 2 - 0.1, D / 2 - 0.5, H / 2), mat=wall, parent=r)
+        if door:
+            mesh("door", "box", (0.08, 1.0, 2.2), (-W / 2 + 0.02, 2.4, 1.1), mat=trim, parent=r, bevel=0.01)
+            mesh("door_knob", "sphere", (0.07, 0.07, 0.07), (-W / 2 + 0.09, 2.0, 1.0),
+                 mat=material("brass", "#b08a45", rough=0.3, metal=1.0), parent=r)
+    if right:
+        mesh("wall_right", "box", (0.2, D + 2, H), (W / 2 + 0.1, D / 2 - 0.5, H / 2), mat=wall, parent=r)
+    loc.slots["floor"] = (0.9, 2.6, 0.0)
+
+
+def build_set(loc):
+    pal = PALETTES[loc.type]
+    r = loc.root
+    wood = material(f"{loc.id}_wood", "#6b4a33", rough=0.45)
+    dark = material(f"{loc.id}_dark", pal["trim"], rough=0.5)
+    accent = material(f"{loc.id}_accent", pal["accent"], rough=0.6)
+    metal = material("steel", "#8d9096", rough=0.3, metal=1.0)
+    cloth = material(f"{loc.id}_cloth", "#c9c0b0", rough=0.9)
+    t = loc.type
+
+    if t == "lineup":
+        build_room(loc, pal, left=False, right=False, door=False)
+        white = material("lineup_lines", "#e8e4dc", rough=0.6)
+        for i in range(8):
+            z = 1.2 + i * 0.15
+            wide = 0.012 if i % 2 else 0.022
+            mesh(f"line{i}", "box", (W - 1, 0.01, wide), (0, D - 0.005, z), mat=white, parent=r)
+        for i, h in enumerate(("5'", "6'", "7'")):
+            text(f"h{i}", h, (-3.5, D - 0.01, 1.5 + i * 0.3), size=0.12, mat=white, parent=r)
+        return
+
+    build_room(loc, pal, back=(t != "alley"))
+
+    if t == "apartment":
+        mesh("sofa_base", "box", (2.4, 0.9, 0.45), (0, 6.3, 0.225), mat=accent, parent=r, bevel=0.06)
+        mesh("sofa_back", "box", (2.4, 0.25, 0.55), (0, 6.75, 0.7), mat=accent, parent=r, bevel=0.06)
+        for sx in (-1.3, 1.3):
+            mesh("sofa_arm", "box", (0.25, 0.9, 0.65), (sx, 6.3, 0.32), mat=accent, parent=r, bevel=0.06)
+        mesh("rug", "box", (3.2, 2.2, 0.01), (0, 4.6, 0.005), mat=material(f"{loc.id}_rug", "#7a6a55", 0.95), parent=r)
+        mesh("table", "box", (1.2, 0.7, 0.06), (0, 4.6, 0.42), mat=wood, parent=r, bevel=0.02)
+        for dx in (-0.5, 0.5):
+            for dy in (-0.27, 0.27):
+                mesh("leg", "box", (0.05, 0.05, 0.4), (dx, 4.6 + dy, 0.2), mat=wood, parent=r)
+        mesh("side_table", "box", (0.6, 0.5, 0.7), (-3.1, 6.4, 0.35), mat=wood, parent=r, bevel=0.02)
+        mesh("lamp_stem", "cyl", (0.04, 0.04, 0.5), (-3.1, 6.4, 0.95), mat=metal, parent=r)
+        mesh("lamp_shade", "cone", (0.45, 0.45, 0.35), (-3.1, 6.4, 1.3), mat=cloth, parent=r)
+        mesh("window", "box", (0.05, 1.6, 1.3), (W / 2 - 0.02, 4.2, 1.7),
+             mat=material("window", "#9fb6cc", 0.2, emission="#9fb6cc", strength=0.6), parent=r)
+        mesh("frame_pic", "box", (1.0, 0.04, 0.7), (1.8, D - 0.02, 1.8), mat=dark, parent=r)
+        loc.slots.update(table=(0.15, 4.6, 0.45), shelf=(-3.1, 6.3, 0.7), wall=(-1.6, D - 0.03, 1.7))
+        loc.chair = (1.6, 4.6, math.radians(90))
+        mesh("chair_seat", "box", (0.55, 0.55, 0.08), (2.0, 4.6, 0.45), mat=wood, parent=r, bevel=0.02)
+        mesh("chair_back", "box", (0.08, 0.55, 0.6), (2.27, 4.6, 0.78), mat=wood, parent=r)
+        loc.lamp = (-3.1, 6.4, 1.25)
+
+    elif t == "office":
+        mesh("desk_top", "box", (2.0, 0.9, 0.06), (0, 5.3, 0.76), mat=wood, parent=r, bevel=0.02)
+        mesh("desk_side", "box", (0.06, 0.85, 0.74), (-0.95, 5.3, 0.37), mat=wood, parent=r)
+        mesh("desk_drawers", "box", (0.5, 0.85, 0.74), (0.7, 5.3, 0.37), mat=wood, parent=r)
+        mesh("chair_seat", "box", (0.55, 0.55, 0.08), (0, 6.1, 0.48), mat=dark, parent=r, bevel=0.03)
+        mesh("chair_back", "box", (0.55, 0.08, 0.6), (0, 6.38, 0.85), mat=dark, parent=r, bevel=0.03)
+        mesh("cabinet", "box", (0.6, 0.7, 1.3), (3.2, 6.3, 0.65), mat=metal, parent=r, bevel=0.01)
+        mesh("blinds", "box", (1.8, 0.04, 1.3), (-1.8, D - 0.02, 1.8),
+             mat=material("blinds", "#d8d2c4", 0.5, emission="#d8d2c4", strength=0.4), parent=r)
+        for i in range(9):
+            mesh("slat", "box", (1.82, 0.05, 0.02), (-1.8, D - 0.06, 1.2 + i * 0.15), mat=dark, parent=r)
+        mesh("lamp_stem", "cyl", (0.03, 0.03, 0.4), (-0.7, 5.4, 0.99), mat=metal, parent=r)
+        mesh("lamp_head", "cone", (0.22, 0.22, 0.15), (-0.7, 5.4, 1.2), mat=accent, parent=r)
+        loc.slots.update(table=(0.1, 5.15, 0.79), shelf=(3.2, 6.25, 1.3), wall=(1.6, D - 0.03, 1.8))
+        loc.chair = (0, 6.0, math.radians(180))
+        loc.lamp = (-0.7, 5.4, 1.15)
+
+    elif t == "museum":
+        marble = material("marble", "#e2ddd3", rough=0.25)
+        for i, x in enumerate((-2.2, 0.0, 2.2)):
+            mesh(f"pedestal{i}", "box", (0.6, 0.6, 1.1), (x, 5.2, 0.55), mat=marble, parent=r, bevel=0.02)
+        for i, x in enumerate((-2.6, 0.0, 2.6)):
+            mesh(f"art_frame{i}", "box", (1.3, 0.06, 1.0), (x, D - 0.03, 2.0), mat=material("gilt", "#a8873f", 0.3, 1.0), parent=r)
+            mesh(f"art{i}", "box", (1.1, 0.07, 0.8), (x, D - 0.03, 2.0),
+                 mat=material(f"canvas{i}", ("#3d5a73", "#7a2e2a", "#4a5a3a")[i], 0.8), parent=r)
+        for x in (-3.0, -1.0, 1.0, 3.0):
+            mesh("post", "cyl", (0.08, 0.08, 0.9), (x, 4.0, 0.45), mat=material("brass", "#b08a45", 0.3, 1.0), parent=r)
+        mesh("rope", "cyl", (0.03, 0.03, 6.0), (0, 4.0, 0.82), rot=(0, math.radians(90), 0),
+             mat=material("velvet", "#7a1f25", 0.9), parent=r)
+        mesh("bench", "box", (1.6, 0.5, 0.45), (0, 2.2, 0.225), mat=dark, parent=r, bevel=0.03)
+        loc.slots.update(table=(0.0, 5.2, 1.11), pedestal=(0.0, 5.2, 1.11), wall=(0.0, D - 0.07, 2.0))
+        loc.chair = (0, 2.2, math.radians(0))
+        loc.lamp = (0, 5.2, 2.8)
+
+    elif t == "alley":
+        brick = material("brick", "#5a3a33", 0.9)
+        mesh("far_wall", "box", (W, 0.3, 6), (0, D + 6, 3), mat=brick, parent=r)
+        mesh("dumpster", "box", (1.6, 0.9, 1.1), (2.9, 4.6, 0.55), mat=material("dumpster", "#2f4a35", 0.6), parent=r, bevel=0.03)
+        mesh("lid", "box", (1.65, 0.95, 0.06), (2.9, 4.6, 1.13), mat=dark, parent=r)
+        mesh("lamp_post", "cyl", (0.08, 0.08, 3.6), (-3.4, 5.6, 1.8), mat=dark, parent=r)
+        mesh("lamp_arm", "box", (0.8, 0.06, 0.06), (-3.05, 5.6, 3.55), mat=dark, parent=r)
+        mesh("lamp_bulb", "sphere", (0.18, 0.18, 0.12), (-2.7, 5.6, 3.45),
+             mat=material("bulb", "#ffd9a0", 0.3, emission="#ffd9a0", strength=8.0), parent=r)
+        mesh("puddle", "cyl", (1.4, 0.9, 0.004), (0.4, 3.0, 0.004), mat=material("puddle", "#0f1216", 0.02, 0.3), parent=r)
+        for i in range(3):
+            mesh(f"crate{i}", "box", (0.6, 0.6, 0.6), (-2.9, 7.5 + i * 0.1, 0.3 + i * 0.6 * (i < 2)), mat=wood, parent=r, bevel=0.02)
+        loc.slots.update(table=(2.9, 4.5, 1.16), wall=(-3.93, 4.0, 1.6), shelf=(-2.9, 7.5, 0.6))
+        loc.lamp = (-2.7, 5.6, 3.3)
+
+    elif t == "study":
+        mesh("bookcase", "box", (3.0, 0.4, 2.6), (-1.5, D - 0.2, 1.3), mat=wood, parent=r)
+        for row in range(5):
+            for b in range(14):
+                hgt = 0.3 + random.random() * 0.12
+                mesh("book", "box", (0.17, 0.3, hgt), (-2.85 + b * 0.2, D - 0.3, 0.12 + row * 0.5 + hgt / 2),
+                     mat=material(f"book{(row * 14 + b) % 5}", ("#7a2e2a", "#2f4a35", "#1f2d4d", "#6b4a33", "#a8873f")[(row * 14 + b) % 5], 0.7),
+                     parent=r)
+        mesh("fireplace", "box", (1.6, 0.5, 1.2), (2.2, D - 0.25, 0.6), mat=material("stone", "#8a8378", 0.8), parent=r, bevel=0.02)
+        mesh("fire_hole", "box", (0.9, 0.3, 0.7), (2.2, D - 0.4, 0.4),
+             mat=material("embers", "#2a0f05", 0.9, emission="#ff6a1a", strength=3.0), parent=r)
+        mesh("desk_top", "box", (1.8, 0.9, 0.07), (0.3, 4.6, 0.78), mat=wood, parent=r, bevel=0.02)
+        for dx in (-0.8, 0.8):
+            mesh("desk_leg", "box", (0.08, 0.8, 0.75), (0.3 + dx, 4.6, 0.37), mat=wood, parent=r)
+        mesh("armchair", "box", (0.9, 0.9, 0.45), (-2.6, 3.4, 0.225), mat=accent, parent=r, bevel=0.08)
+        mesh("armchair_back", "box", (0.9, 0.25, 0.7), (-2.6, 3.85, 0.7), mat=accent, parent=r, bevel=0.08)
+        mesh("lamp", "cyl", (0.03, 0.03, 0.4), (0.9, 4.7, 1.0), mat=material("brass", "#b08a45", 0.3, 1.0), parent=r)
+        mesh("lamp_shade", "cone", (0.3, 0.3, 0.2), (0.9, 4.7, 1.25), mat=material("green_glass", "#2f6b46", 0.3), parent=r)
+        loc.slots.update(table=(0.2, 4.5, 0.82), shelf=(2.2, D - 0.3, 1.2), wall=(2.2, D - 0.03, 2.2))
+        loc.chair = (-2.6, 3.35, math.radians(0))
+        loc.lamp = (0.9, 4.7, 1.2)
+
+    elif t == "vault":
+        mesh("vault_door", "cyl", (2.4, 2.4, 0.3), (0, D - 0.1, 1.5), rot=(math.radians(90), 0, 0), mat=metal, parent=r, segments=40)
+        mesh("vault_wheel", "torus", (0.7, 0.7, 0.7), (0, D - 0.3, 1.5), rot=(math.radians(90), 0, 0),
+             mat=material("brass", "#b08a45", 0.3, 1.0), parent=r)
+        for side in (-1, 1):
+            for row in range(5):
+                for col in range(4):
+                    mesh("box", "box", (0.04, 0.55, 0.38), (side * (W / 2 - 0.02), 2.0 + col * 0.6, 0.4 + row * 0.42),
+                         mat=material("deposit", "#9a9ea6", 0.35, 1.0), parent=r)
+        mesh("table", "box", (1.4, 0.8, 0.06), (0, 4.2, 0.9), mat=metal, parent=r)
+        mesh("table_base", "box", (0.3, 0.3, 0.88), (0, 4.2, 0.44), mat=dark, parent=r)
+        loc.slots.update(table=(0.1, 4.2, 0.93), wall=(3.95, 3.2, 1.6), shelf=(0, 4.2, 0.93))
+        loc.lamp = (0, 4.2, 2.9)
+
+    elif t == "kitchen":
+        mesh("counter", "box", (W - 0.4, 0.7, 0.9), (0, D - 0.35, 0.45), mat=material("cabinets", "#e8e4dc", 0.5), parent=r, bevel=0.01)
+        mesh("counter_top", "box", (W - 0.4, 0.75, 0.05), (0, D - 0.37, 0.92), mat=dark, parent=r)
+        mesh("fridge", "box", (0.9, 0.75, 2.0), (-3.3, D - 0.4, 1.0), mat=material("fridge", "#cfd3d6", 0.3, 0.6), parent=r, bevel=0.03)
+        mesh("island", "box", (1.6, 0.9, 0.9), (0.5, 4.0, 0.45), mat=wood, parent=r, bevel=0.02)
+        for i in range(3):
+            mesh("pan", "cyl", (0.3, 0.3, 0.05), (1.0 + i * 0.5, D - 0.03, 1.8), rot=(math.radians(90), 0, 0), mat=metal, parent=r)
+        loc.slots.update(table=(0.5, 3.95, 0.92), counter=(1.6, D - 0.4, 0.95), shelf=(-1.2, D - 0.4, 0.95),
+                         wall=(-1.0, D - 0.03, 1.8))
+        loc.lamp = (0.5, 4.0, 2.8)
+
+    if not hasattr(loc, "lamp"):
+        loc.lamp = (0, 4, 2.8)
+
+
+def light(name, kind, loc, energy, color=(1, 1, 1), size=1.0, rot=(0, 0, 0), parent=None):
+    ld = bpy.data.lights.new(name, kind)
+    ld.energy = energy
+    ld.color = color
+    if kind == "AREA":
+        ld.size = size
+    elif kind in ("POINT", "SPOT"):
+        ld.shadow_soft_size = size
+    o = bpy.data.objects.new(name, ld)
+    collection().objects.link(o)
+    o.location = loc
+    o.rotation_euler = rot
+    if parent:
+        o.parent = parent
+    return o
+
+
+def light_set(loc):
+    mood = (loc.mood or "night").lower()
+    r = loc.root
+    warm = (1.0, 0.82, 0.62)
+    cool = (0.62, 0.74, 1.0)
+    if mood == "day":
+        light("key", "AREA", (2.5, -1.5, 4.5), 900, (1, 0.97, 0.92), 5, (math.radians(55), 0, math.radians(25)), r)
+        light("fill", "AREA", (-3, 1, 3), 300, cool, 4, (math.radians(70), 0, math.radians(-60)), r)
+        light("top", "AREA", (0, 4, 3.1), 400, (1, 1, 1), 5, parent=r)
+    elif mood == "noir":
+        light("key", "SPOT", (-3.2, 1.0, 3.0), 2200, warm, 0.1, (math.radians(60), 0, math.radians(-50)), r).data.spot_size = math.radians(55)
+        light("fill", "AREA", (3, -2, 3), 60, cool, 4, (math.radians(60), 0, math.radians(40)), r)
+    else:  # night / tense / alarm
+        light("key", "AREA", (2.5, -1.5, 4.0), 650, cool, 4, (math.radians(55), 0, math.radians(25)), r)
+        light("rim", "AREA", (-2.5, 6.5, 3.0), 350, cool, 3, (math.radians(-60), 0, math.radians(200)), r)
+        light("practical", "POINT", loc.lamp, 160, warm, 0.2, parent=r)
+        light("bounce", "AREA", (0, 3.5, 3.1), 120, (0.8, 0.85, 1.0), 6, parent=r)
+    if mood == "alarm":
+        red = light("alarm", "POINT", (0, 5.5, 2.9), 0, (1, 0.1, 0.08), 0.3, parent=r)
+        return red
+    return None
+
+
+# ----------------------------------------------------------------- props
+
+PROP_SIZES = {
+    "key": 0.14, "phone": 0.2, "letter": 0.3, "glass": 0.18, "cup": 0.14, "bottle": 0.38,
+    "watch": 0.12, "ring": 0.07, "jewel": 0.16, "necklace": 0.25, "painting": 0.9, "bag": 0.5,
+    "briefcase": 0.5, "safe": 0.6, "candlestick": 0.4, "laptop": 0.4, "photo": 0.25,
+    "footprints": 1.6, "chalk_outline": 1.9, "book": 0.28, "glove": 0.24, "umbrella": 0.95,
+    "flashlight": 0.28, "receipt": 0.18, "clock": 0.35, "vase": 0.4, "keycard": 0.1,
+}
+PROP_TYPES = list(PROP_SIZES)
+SCALE_UP = 1.5   # props are a little bigger than life so they read on a phone screen
+
+
+def build_prop(ptype, name, parent):
+    """Builds a prop centred on its parent, sitting on z=0. Returns the root empty."""
+    root = empty(name, parent=parent)
+    k = SCALE_UP
+    t = ptype
+    gold = material("gold", "#c9a14a", 0.25, 1.0)
+    steel = material("steel", "#8d9096", 0.3, 1.0)
+    black = material("plastic_black", "#151517", 0.35)
+    paper = material("paper", "#ece6d8", 0.8)
+    m = lambda *a, **kw: mesh(*a, parent=root, **kw)
+    if t == "key":
+        m("ring", "torus", (0.05 * k, 0.05 * k, 0.06 * k), (-0.05 * k, 0, 0.006 * k), mat=gold)
+        m("shaft", "box", (0.09 * k, 0.012 * k, 0.008 * k), (0.02 * k, 0, 0.005 * k), mat=gold)
+        m("bit", "box", (0.015 * k, 0.025 * k, 0.008 * k), (0.06 * k, -0.015 * k, 0.005 * k), mat=gold)
+    elif t == "keycard":
+        m("card", "box", (0.085 * k, 0.054 * k, 0.003 * k), (0, 0, 0.002 * k), mat=material("card", "#e8e4dc", 0.4))
+        m("stripe", "box", (0.085 * k, 0.012 * k, 0.004 * k), (0, 0.015 * k, 0.002 * k), mat=black)
+    elif t == "phone":
+        m("body", "box", (0.075 * k, 0.155 * k, 0.009 * k), (0, 0, 0.005 * k), mat=black, bevel=0.004)
+        m("screen", "box", (0.068 * k, 0.145 * k, 0.002 * k), (0, 0, 0.0095 * k),
+          mat=material("screen", "#0d1a26", 0.1, emission="#5aa0ff", strength=1.5))
+    elif t in ("letter", "receipt", "photo"):
+        w, d = {"letter": (0.21, 0.15), "receipt": (0.07, 0.18), "photo": (0.15, 0.1)}[t]
+        o = m("paper", "box", (w * k, d * k, 0.002), (0, 0, 0.001), rot=(0, 0, math.radians(12)),
+              mat=paper if t != "photo" else material("photo", "#3a4a5a", 0.3))
+        if t == "letter":
+            for i in range(5):
+                m("line", "box", (0.15 * k, 0.003 * k, 0.0005), (0, (0.05 - i * 0.022) * k, 0.0025), rot=(0, 0, math.radians(12)), mat=black)
+    elif t in ("glass", "cup", "bottle", "vase"):
+        if t == "glass":
+            m("glass", "cyl", (0.07 * k, 0.07 * k, 0.12 * k), (0, 0, 0.06 * k), mat=material("glass", "#cfe3ea", 0.05, transmission=0.95))
+            m("liquid", "cyl", (0.06 * k, 0.06 * k, 0.05 * k), (0, 0, 0.03 * k), mat=material("wine", "#5a0f1a", 0.1))
+        elif t == "cup":
+            m("cup", "cyl", (0.08 * k, 0.08 * k, 0.09 * k), (0, 0, 0.045 * k), mat=material("ceramic", "#e8e4dc", 0.3))
+            m("handle", "torus", (0.04 * k, 0.04 * k, 0.05 * k), (0.045 * k, 0, 0.05 * k), rot=(math.radians(90), 0, 0), mat=material("ceramic", "#e8e4dc", 0.3))
+        elif t == "bottle":
+            m("bottle", "cyl", (0.08 * k, 0.08 * k, 0.24 * k), (0, 0, 0.12 * k), mat=material("bottle", "#1f4a2a", 0.1, transmission=0.5))
+            m("neck", "cyl", (0.03 * k, 0.03 * k, 0.1 * k), (0, 0, 0.29 * k), mat=material("bottle", "#1f4a2a", 0.1, transmission=0.5))
+        else:
+            m("vase", "sphere", (0.22 * k, 0.22 * k, 0.3 * k), (0, 0, 0.15 * k), mat=material("porcelain", "#dfe6ee", 0.2))
+            m("neck", "cyl", (0.09 * k, 0.09 * k, 0.12 * k), (0, 0, 0.32 * k), mat=material("porcelain", "#dfe6ee", 0.2))
+    elif t == "watch":
+        m("face", "cyl", (0.045 * k, 0.045 * k, 0.012 * k), (0, 0, 0.01 * k), mat=gold)
+        m("glass", "cyl", (0.038 * k, 0.038 * k, 0.003 * k), (0, 0, 0.017 * k), mat=paper)
+        m("strap", "box", (0.025 * k, 0.2 * k, 0.004 * k), (0, 0, 0.003 * k), mat=material("leather", "#3a2418", 0.6))
+    elif t in ("ring", "necklace"):
+        if t == "ring":
+            m("band", "torus", (0.025 * k, 0.025 * k, 0.03 * k), (0, 0, 0.004 * k), mat=gold)
+            m("stone", "ico", (0.018 * k, 0.018 * k, 0.018 * k), (0.022 * k, 0, 0.012 * k), mat=material("diamond", "#dff3ff", 0.0, transmission=0.9))
+        else:
+            m("chain", "torus", (0.16 * k, 0.2 * k, 0.03 * k), (0, 0, 0.004 * k), mat=gold)
+            m("pendant", "ico", (0.04 * k, 0.04 * k, 0.04 * k), (0, -0.1 * k, 0.015 * k), mat=material("ruby", "#b0102a", 0.05, emission="#b0102a", strength=0.4))
+    elif t == "jewel":
+        m("gem", "ico", (0.12 * k, 0.12 * k, 0.1 * k), (0, 0, 0.06 * k), mat=material("sapphire", "#1f4fd0", 0.02, emission="#1f4fd0", strength=0.6))
+        m("cushion", "box", (0.18 * k, 0.18 * k, 0.03 * k), (0, 0, 0.015 * k), mat=material("velvet", "#7a1f25", 0.9), bevel=0.01)
+    elif t == "painting":
+        m("frame", "box", (0.7 * k, 0.05, 0.5 * k), (0, 0, 0.25 * k), mat=gold)
+        m("canvas", "box", (0.6 * k, 0.055, 0.4 * k), (0, 0, 0.25 * k), mat=material("canvas_art", "#3d5a73", 0.8))
+    elif t in ("bag", "briefcase"):
+        m("body", "box", (0.4 * k, 0.12 * k, 0.3 * k), (0, 0, 0.15 * k), mat=material("leather", "#3a2418", 0.6), bevel=0.02)
+        m("handle", "torus", (0.08 * k, 0.08 * k, 0.1 * k), (0, 0, 0.31 * k), rot=(math.radians(90), 0, 0), mat=black)
+        if t == "briefcase":
+            m("lock", "box", (0.04 * k, 0.01, 0.02 * k), (0, -0.065 * k, 0.26 * k), mat=gold)
+    elif t == "safe":
+        m("body", "box", (0.5 * k, 0.5 * k, 0.5 * k), (0, 0, 0.25 * k), mat=material("safe", "#2e3136", 0.4, 0.7), bevel=0.01)
+        m("dial", "cyl", (0.1 * k, 0.1 * k, 0.02 * k), (0, -0.26 * k, 0.28 * k), rot=(math.radians(90), 0, 0), mat=steel)
+        m("handle", "box", (0.12 * k, 0.03 * k, 0.02 * k), (0.12 * k, -0.26 * k, 0.2 * k), mat=steel)
+    elif t == "candlestick":
+        m("base", "cyl", (0.1 * k, 0.1 * k, 0.02 * k), (0, 0, 0.01 * k), mat=gold)
+        m("stem", "cyl", (0.03 * k, 0.03 * k, 0.22 * k), (0, 0, 0.13 * k), mat=gold)
+        m("candle", "cyl", (0.025 * k, 0.025 * k, 0.1 * k), (0, 0, 0.29 * k), mat=material("wax", "#efe8d6", 0.6))
+        m("flame", "sphere", (0.015 * k, 0.015 * k, 0.03 * k), (0, 0, 0.355 * k), mat=material("flame", "#ffb347", 0.5, emission="#ffb347", strength=12))
+    elif t == "laptop":
+        m("base", "box", (0.32 * k, 0.22 * k, 0.015 * k), (0, 0, 0.008 * k), mat=steel, bevel=0.003)
+        m("lid", "box", (0.32 * k, 0.01 * k, 0.21 * k), (0, 0.11 * k, 0.11 * k), rot=(math.radians(-12), 0, 0), mat=steel)
+        m("screen", "box", (0.29 * k, 0.012 * k, 0.18 * k), (0, 0.104 * k, 0.11 * k), rot=(math.radians(-12), 0, 0),
+          mat=material("screen", "#0d1a26", 0.1, emission="#5aa0ff", strength=1.5))
+    elif t == "book":
+        m("book", "box", (0.16 * k, 0.24 * k, 0.04 * k), (0, 0, 0.02 * k), mat=material("cover", "#7a2e2a", 0.6), bevel=0.002)
+    elif t == "glove":
+        lm = material("glove", "#151517", 0.5)
+        m("palm", "box", (0.09 * k, 0.11 * k, 0.025 * k), (0, 0, 0.012 * k), mat=lm, bevel=0.01)
+        for i in range(4):
+            m("finger", "box", (0.018 * k, 0.07 * k, 0.018 * k), ((-0.03 + i * 0.02) * k, 0.085 * k, 0.01 * k), mat=lm, bevel=0.005)
+    elif t == "umbrella":
+        m("shaft", "cyl", (0.025 * k, 0.025 * k, 0.9 * k), (0, 0, 0.02 * k), rot=(math.radians(90), 0, 0), mat=black)
+        m("canopy", "cone", (0.14 * k, 0.14 * k, 0.55 * k), (0, 0.05 * k, 0.07 * k), rot=(math.radians(-90), 0, 0), mat=black)
+    elif t == "flashlight":
+        m("body", "cyl", (0.04 * k, 0.04 * k, 0.24 * k), (0, 0, 0.02 * k), rot=(0, math.radians(90), 0), mat=black)
+        m("lens", "cyl", (0.05 * k, 0.05 * k, 0.02 * k), (0.12 * k, 0, 0.025 * k), rot=(0, math.radians(90), 0),
+          mat=material("lens", "#fff6dd", 0.1, emission="#fff6dd", strength=4))
+    elif t == "clock":
+        m("clock", "cyl", (0.35 * k, 0.35 * k, 0.04 * k), (0, 0, 0.175 * k), rot=(math.radians(90), 0, 0), mat=paper)
+        m("rim", "torus", (0.36 * k, 0.36 * k, 0.3 * k), (0, 0, 0.175 * k), rot=(math.radians(90), 0, 0), mat=black)
+        m("hand_h", "box", (0.012 * k, 0.01, 0.09 * k), (0.02 * k, -0.03 * k, 0.21 * k), rot=(0, math.radians(-40), 0), mat=black)
+        m("hand_m", "box", (0.008 * k, 0.01, 0.13 * k), (0, -0.031 * k, 0.175 * k), rot=(0, math.radians(100), 0), mat=black)
+    elif t == "footprints":
+        mud = material("mud", "#24170f", 0.9)
+        for i in range(6):
+            side = 1 if i % 2 else -1
+            m("print", "cyl", (0.11, 0.27, 0.003), (side * 0.1, i * 0.32 - 0.8, 0.002), mat=mud)
+    elif t == "chalk_outline":
+        chalk = material("chalk", "#f2f0ea", 0.9, emission="#f2f0ea", strength=0.3)
+        m("head", "torus", (0.24, 0.27, 0.01), (0, 0.78, 0.002), mat=chalk)
+        for (x, y, l, a) in ((-0.2, 0.2, 0.75, 0), (0.2, 0.2, 0.75, 0), (-0.12, -0.55, 0.85, 6), (0.12, -0.55, 0.85, -6),
+                             (-0.45, 0.35, 0.65, 35), (0.45, 0.35, 0.65, -35)):
+            m("line", "box", (0.025, l, 0.004), (x, y, 0.002), rot=(0, 0, math.radians(a)), mat=chalk)
+    else:  # unknown type: an evidence box with a label
+        m("evidence", "box", (0.25 * k, 0.18 * k, 0.14 * k), (0, 0, 0.07 * k), mat=material("cardboard", "#a07a4a", 0.8), bevel=0.005)
+        m("tag", "box", (0.12 * k, 0.005, 0.06 * k), (0, -0.093 * k, 0.07 * k), mat=paper)
+    return root
+
+
+# ----------------------------------------------------------------- mannequin characters
+
+class Rig:
+    """A faceless clay mannequin built from simple shapes, with joints we can keyframe."""
+
+    def __init__(self, name, spec):
+        s = float(spec.get("height", 1.75)) / 1.75
+        build = {"slim": 0.88, "broad": 1.18}.get(spec.get("build"), 1.0)
+        shirt = material(f"shirt_{spec.get('color', 'grey')}", spec.get("color", "grey"), 0.75)
+        pants = material(f"pants_{spec.get('pants', 'charcoal')}", spec.get("pants", "charcoal"), 0.8)
+        skin = material(f"skin_{spec.get('skin', 'clay')}", SKIN.get(spec.get("skin"), SKIN["clay"]), 0.55)
+        shoe = material("shoes", "#141416", 0.45)
+        self.root = empty(name)
+        self.root.scale = (s, s, s)
+        R = self.root
+        self.hips = empty("hips", (0, 0, 0.93), R)
+        self.torso = mesh("torso", "sphere", (0.44 * build, 0.25 * build, 0.66), (0, 0, 0.32), mat=shirt, parent=self.hips)
+        self.chest = empty("chest", (0, 0, 0.32), self.hips)
+        self.neck = empty("neck", (0, 0, 0.3), self.chest)
+        mesh("neck_m", "cyl", (0.09, 0.09, 0.1), (0, 0, 0.02), mat=skin, parent=self.neck)
+        self.head = empty("head", (0, 0, 0.06), self.neck)
+        self.head_mesh = mesh("head_m", "sphere", (0.21, 0.23, 0.26), (0, 0, 0.12), mat=skin, parent=self.head)
+        self.limbs = {}
+        for side, sx in (("L", 1), ("R", -1)):
+            sh = empty(f"shoulder_{side}", (sx * 0.24 * build, 0, 0.23), self.chest)
+            mesh("upper_arm", "cyl", (0.1, 0.1, 0.32), (0, 0, -0.16), mat=shirt, parent=sh)
+            el = empty(f"elbow_{side}", (0, 0, -0.32), sh)
+            mesh("forearm", "cyl", (0.085, 0.085, 0.29), (0, 0, -0.145), mat=shirt, parent=el)
+            mesh("hand", "sphere", (0.08, 0.06, 0.11), (0, 0, -0.33), mat=skin, parent=el)
+            hp = empty(f"hip_{side}", (sx * 0.1 * build, 0, -0.02), self.hips)
+            mesh("thigh", "cyl", (0.14, 0.14, 0.45), (0, 0, -0.225), mat=pants, parent=hp)
+            kn = empty(f"knee_{side}", (0, 0, -0.45), hp)
+            mesh("shin", "cyl", (0.11, 0.11, 0.44), (0, 0, -0.22), mat=pants, parent=kn)
+            mesh("foot", "box", (0.11, 0.24, 0.07), (0, -0.05, -0.45), mat=shoe, parent=kn, bevel=0.02)
+            self.limbs[side] = dict(shoulder=sh, elbow=el, hip=hp, knee=kn)
+        acc = (spec.get("accessory") or "").lower()
+        hm = self.head
+        if acc in ("hat", "fedora"):
+            hat = material("hat", spec.get("hat_color", "charcoal"), 0.7)
+            mesh("brim", "cyl", (0.36, 0.36, 0.02), (0, 0, 0.22), mat=hat, parent=hm)
+            mesh("crown", "cyl", (0.22, 0.22, 0.13), (0, 0, 0.29), mat=hat, parent=hm)
+        elif acc == "cap":
+            hat = material("cap", spec.get("hat_color", "navy"), 0.7)
+            mesh("cap", "sphere", (0.23, 0.25, 0.16), (0, 0, 0.2), mat=hat, parent=hm)
+            mesh("peak", "box", (0.18, 0.14, 0.015), (0, -0.15, 0.17), mat=hat, parent=hm)
+        elif acc == "glasses":
+            g = material("frames", "#141416", 0.3)
+            for sx in (-1, 1):
+                mesh("lens", "torus", (0.06, 0.06, 0.05), (sx * 0.05, -0.115, 0.14), rot=(math.radians(90), 0, 0), mat=g, parent=hm)
+        elif acc == "mask":
+            mesh("mask", "box", (0.23, 0.05, 0.05), (0, -0.1, 0.15), mat=material("mask", "#101012", 0.6), parent=hm)
+        elif acc in ("hair", "long_hair"):
+            hair = material("hair", spec.get("hair_color", "#2a1d14"), 0.7)
+            mesh("hair", "sphere", (0.23, 0.25, 0.2), (0, 0.02, 0.19), mat=hair, parent=hm)
+            if acc == "long_hair":
+                mesh("hair_back", "box", (0.22, 0.08, 0.26), (0, 0.1, 0.03), mat=hair, parent=hm, bevel=0.03)
+        elif acc == "tie":
+            mesh("tie", "box", (0.06, 0.02, 0.3), (0, -0.125 * build, 0.1), mat=material("tie", ACCENT, 0.6), parent=self.chest)
+        elif acc == "apron":
+            mesh("apron", "box", (0.32, 0.02, 0.5), (0, -0.13 * build, -0.1), mat=material("apron", "#e8e4dc", 0.8), parent=self.chest)
+
+    # --- pose helpers (angles in degrees, X = swing forward(-)/back(+))
+    def j(self, side, joint):
+        return self.limbs[side][joint]
+
+    def pose(self, frame, **angles):
+        """angles like armL=-30, armR=20, elbowL=-20, legL=..., kneeL=..., head_z=..., chest_x=..."""
+        mapping = {
+            "armL": (self.j("L", "shoulder"), 0), "armR": (self.j("R", "shoulder"), 0),
+            "armL_side": (self.j("L", "shoulder"), 1), "armR_side": (self.j("R", "shoulder"), 1),
+            "elbowL": (self.j("L", "elbow"), 0), "elbowR": (self.j("R", "elbow"), 0),
+            "legL": (self.j("L", "hip"), 0), "legR": (self.j("R", "hip"), 0),
+            "kneeL": (self.j("L", "knee"), 0), "kneeR": (self.j("R", "knee"), 0),
+            "head_z": (self.head, 2), "head_x": (self.head, 0), "chest_x": (self.chest, 0), "chest_z": (self.chest, 2),
+        }
+        for k, v in angles.items():
+            obj, axis = mapping[k]
+            e = list(obj.rotation_euler)
+            e[axis] = math.radians(v)
+            obj.rotation_euler = e
+            obj.keyframe_insert("rotation_euler", index=axis, frame=frame)
+
+    def neutral(self, frame):
+        self.pose(frame, armL=0, armR=0, armL_side=4, armR_side=-4, elbowL=-8, elbowR=-8, legL=0, legR=0,
+                  kneeL=0, kneeR=0, head_z=0, head_x=0, chest_x=0, chest_z=0)
+        self.hips.location = (0, 0, 0.93)
+        self.hips.keyframe_insert("location", frame=frame)
+
+
+def face_angle(dx, dy):
+    """Z rotation that makes a mannequin (built facing -Y) face direction (dx, dy)."""
+    return math.atan2(dx, -dy)
+
+
+# ----------------------------------------------------------------- animation of one appearance
+
+def animate(rig, action, f0, f1, place, cam_pos, target_pos, chair, door):
+    R = rig.root
+    rng = random.Random(R.name)
+    dur = max(1, f1 - f0)
+    to_cam = face_angle(cam_pos.x - place.x, cam_pos.y - place.y)
+    to_cam = to_cam * 0.55  # three-quarter turn toward the camera reads better than staring into it
+    facing = to_cam
+    if target_pos is not None and action in ("point", "look", "talk"):
+        facing = face_angle(target_pos.x - place.x, target_pos.y - place.y)
+
+    last = {}
+
+    def put(frame, loc, rz, rx=0.0):
+        R.location = loc
+        R.rotation_euler = (rx, 0, rz)
+        R.keyframe_insert("location", frame=frame)
+        R.keyframe_insert("rotation_euler", frame=frame)
+        if frame >= last.get("frame", -1):
+            last.update(frame=frame, loc=Vector(loc), rot=(rx, 0, rz))
+
+    def hold_to_end():
+        # Keep the last pose until the cut, then pop offscreen (a constant key stops the
+        # in-between frames from sliding toward the offscreen position).
+        if not last:
+            return
+        set_interp("CONSTANT")
+        R.location = last["loc"]
+        R.rotation_euler = last["rot"]
+        R.keyframe_insert("location", frame=f1)
+        R.keyframe_insert("rotation_euler", frame=f1)
+        set_interp("BEZIER")
+
+    # offscreen before and after this shot (constant keys so it pops in/out on the cut)
+    set_interp("CONSTANT")
+    R.location = OFFSCREEN
+    R.keyframe_insert("location", frame=max(1, f0 - 1))
+    R.location = OFFSCREEN
+    R.keyframe_insert("location", frame=f1 + 1)
+    set_interp("BEZIER")
+
+    rig.neutral(f0)
+
+    def walk_cycle(a, b, speed=1.0):
+        step = max(4, int(FPS * 0.5 / speed))
+        fr, n = a, 0
+        while fr <= b:
+            s = 1 if n % 2 == 0 else -1
+            amp = 26 * speed ** 0.5
+            rig.pose(fr, legL=s * amp, legR=-s * amp, kneeL=max(0, -s) * 35 + 5, kneeR=max(0, s) * 35 + 5,
+                     armL=-s * 18, armR=s * 18, elbowL=-15, elbowR=-15)
+            fr += step
+            n += 1
+        rig.neutral(b + 1)
+
+    def idle(a, b, nervous=False):
+        fr = a
+        period = int(FPS * (0.7 if nervous else 1.8))
+        while fr <= b:
+            rig.pose(fr, chest_x=rng.uniform(-2, 2), head_z=rng.uniform(-25, 25) if nervous else rng.uniform(-8, 8),
+                     head_x=rng.uniform(-4, 6))
+            fr += period
+
+    if action in ("walk", "enter"):
+        start = door if door is not None else place + Vector((-3.0, 0.6, 0))
+        mid = f0 + int(dur * 0.6)
+        heading = face_angle(place.x - start.x, place.y - start.y)
+        set_interp("LINEAR")
+        put(f0, start, heading)
+        put(mid, place, heading)
+        set_interp("BEZIER")
+        walk_cycle(f0, mid)
+        put(min(f1, mid + 8), place, facing)
+        idle(mid + 8, f1)
+    elif action in ("run", "exit", "leave"):
+        end = door if door is not None else place + Vector((-3.5, 0, 0))
+        heading = face_angle(end.x - place.x, end.y - place.y)
+        set_interp("LINEAR")
+        put(f0, place, heading)
+        put(f1 - 1, end, heading)
+        set_interp("BEZIER")
+        walk_cycle(f0, f1, speed=1.8)
+    elif action == "sit" and chair is not None:
+        cx, cy, ca = chair
+        seat = Vector((cx, cy, 0)) + (place - place)  # chair position is absolute
+        put(f0, seat, ca)
+        rig.hips.location = (0, 0.12, 0.52)
+        rig.hips.keyframe_insert("location", frame=f0)
+        rig.pose(f0, legL=-88, legR=-88, kneeL=88, kneeR=88, armL=-35, armR=-35, elbowL=-30, elbowR=-30)
+        idle(f0 + 4, f1)
+    elif action == "fall":
+        put(f0, place, facing)
+        hit = f0 + max(6, int(dur * 0.35))
+        put(hit, place, facing)
+        put(hit + 14, place + Vector((0, 0.1, 0.12)), facing, math.radians(-88))
+        rig.pose(hit, armL=-40, armR=-40)
+        rig.pose(hit + 14, armL=-160, armR=-150, legL=10, legR=-6)
+    elif action in ("lying", "body", "unconscious"):
+        put(f0, place + Vector((0, 0, 0.12)), rng.uniform(-0.6, 0.6), math.radians(-88))
+        rig.pose(f0, armL=-150, armR=-30, legL=12, legR=-8, kneeL=20)
+    elif action == "turn":
+        put(f0, place, facing + math.pi)
+        t = f0 + int(dur * 0.4)
+        put(t, place, facing + math.pi)
+        put(t + 14, place, facing)
+        idle(t + 14, f1)
+    elif action == "point":
+        put(f0, place, facing)
+        idle(f0, f1)
+        up = f0 + min(12, dur // 3)
+        rig.pose(up, armR=-84, elbowR=0, armR_side=-6)
+    elif action == "look":
+        put(f0, place, to_cam)
+        idle(f0, f0 + dur // 3)
+        tw = math.degrees(facing - to_cam)
+        rig.pose(f0 + dur // 3 + 6, head_z=max(-70, min(70, tw)))
+    elif action == "talk":
+        put(f0, place, facing)
+        fr = f0
+        while fr < f1:
+            rig.pose(fr, armR=rng.uniform(-45, -15), elbowR=rng.uniform(-60, -30), head_x=rng.uniform(-6, 6))
+            fr += int(FPS * 0.6)
+    elif action == "crouch":
+        put(f0, place, facing)
+        rig.hips.location = (0, 0.05, 0.55)
+        rig.hips.keyframe_insert("location", frame=f0 + 6)
+        rig.pose(f0 + 6, legL=-70, legR=-60, kneeL=120, kneeR=110, chest_x=-25, armL=-50, armR=-60)
+    elif action == "hands_up":
+        put(f0, place, to_cam)
+        rig.pose(f0 + 8, armL=-170, armR=-170, elbowL=-10, elbowR=-10)
+        idle(f0 + 8, f1, nervous=True)
+    else:  # idle / nervous / stand
+        put(f0, place, facing)
+        idle(f0, f1, nervous=(action == "nervous"))
+    hold_to_end()
+
+
+# ----------------------------------------------------------------- cameras
+
+def make_camera(name, lens):
+    cd = bpy.data.cameras.new(name)
+    cd.lens = lens
+    cd.clip_start = 0.02
+    cd.clip_end = 200
+    o = bpy.data.objects.new(name, cd)
+    collection().objects.link(o)
+    target = empty(name + "_target")
+    c = o.constraints.new("TRACK_TO")
+    c.target = target
+    c.track_axis = "TRACK_NEGATIVE_Z"
+    c.up_axis = "UP_Y"
+    return o, target
+
+
+def camera_moves(shot_type, focus, set_origin, size=0.3):
+    """Returns (lens, start_pos, end_pos, start_target, end_target, dof) in world space."""
+    O = set_origin
+    f = focus
+    rnd = random.Random(str(focus))
+    side = rnd.choice((-1, 1))
+    if shot_type in ("establishing",):
+        return 18, O + Vector((side * 1.0, -4.2, 5.2)), O + Vector((side * 0.4, -3.0, 3.4)), \
+            O + Vector((0, 4.5, 0.4)), O + Vector((0, 4.2, 0.9)), None
+    if shot_type in ("wide",):
+        return 18, O + Vector((side * 1.4, -3.4, 2.5)), O + Vector((side * 0.9, -2.5, 2.2)), \
+            O + Vector((0, 4.0, 1.0)), O + Vector((0, 4.2, 1.0)), None
+    if shot_type in ("closeup", "closeup_prop", "clue", "insert"):
+        d = max(0.45, size * 3.2)
+        return 50, f + Vector((side * d * 0.45, -d, d * 0.55)), f + Vector((side * d * 0.15, -d * 0.75, d * 0.42)), \
+            f, f, (f, 2.2)
+    if shot_type in ("character", "medium", "portrait"):
+        head = f + Vector((0, 0, 1.45))
+        return 35, head + Vector((side * 0.5, -2.7, 0.05)), head + Vector((side * 0.3, -2.1, 0.0)), \
+            head + Vector((0, 0, -0.15)), head + Vector((0, 0, -0.1)), (head, 2.8)
+    if shot_type in ("reveal", "face"):
+        head = f + Vector((0, 0, 1.6))
+        return 50, head + Vector((side * 0.3, -2.6, -0.1)), head + Vector((side * 0.1, -1.6, -0.05)), \
+            head + Vector((0, 0, -0.1)), head + Vector((0, 0, -0.08)), (head, 2.0)
+    if shot_type in ("overhead", "top"):
+        return 24, f + Vector((0.01, -0.3, 6.0)), f + Vector((0.01, -0.2, 4.6)), f, f, None
+    if shot_type in ("dolly", "track", "pan"):
+        y = f.y - 3.0
+        return 28, Vector((f.x - 2.2, y, 1.6)), Vector((f.x + 2.2, y, 1.5)), f + Vector((0, 0, 0.8)), \
+            f + Vector((0, 0, 0.8)), None
+    if shot_type in ("lineup",):
+        return 26, O + Vector((0, 1.6, 1.45)), O + Vector((0, 2.3, 1.42)), O + Vector((0, 6.5, 1.3)), \
+            O + Vector((0, 6.5, 1.32)), None
+    if shot_type in ("low", "low_angle"):
+        return 24, f + Vector((side * 0.8, -2.2, 0.3)), f + Vector((side * 0.5, -1.8, 0.35)), \
+            f + Vector((0, 0, 1.3)), f + Vector((0, 0, 1.4)), None
+    # default: medium wide
+    return 24, f + Vector((side * 1.0, -4.0, 1.9)), f + Vector((side * 0.6, -3.3, 1.8)), \
+        f + Vector((0, 0, 0.9)), f + Vector((0, 0, 0.9)), None
+
+
+# ----------------------------------------------------------------- render settings
+
+def configure_render(scene, plan, mode, engine_override):
+    engine_set = None
+    wanted = [engine_override] if engine_override else ["BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"]
+    for eng in wanted:
+        try:
+            scene.render.engine = eng
+            engine_set = eng
+            break
+        except TypeError:
+            pass
+    if engine_set is None:
+        raise RuntimeError("Blender's EEVEE render engine was not found.")
+    r = scene.render
+    r.resolution_x, r.resolution_y = 1080, 1920
+    r.resolution_percentage = {"preview": 40, "draft": 50}.get(mode, 100)
+    if plan.get("resolution_percent"):  # developer/testing override
+        r.resolution_percentage = int(plan["resolution_percent"])
+    r.fps = FPS
+    samples = {"preview": 12, "draft": 24}.get(mode, int(plan.get("samples", 48)))
+    if plan.get("samples_override"):
+        samples = int(plan["samples_override"])
+    try:
+        scene.eevee.taa_render_samples = samples
+    except Exception:
+        pass
+    if engine_set == "CYCLES":
+        scene.cycles.samples = 8
+        scene.cycles.device = "CPU"
+    for attr, val in (("use_raytracing", mode != "preview"), ("use_gtao", True), ("use_shadows", True)):
+        try:
+            setattr(scene.eevee, attr, val)
+        except Exception:
+            pass
+    try:
+        scene.view_settings.view_transform = "AgX"
+        for look in ("AgX - Medium High Contrast", "Medium High Contrast", "AgX - Punchy", "Punchy"):
+            try:
+                scene.view_settings.look = look
+                break
+            except TypeError:
+                continue
+    except Exception:
+        pass
+    r.image_settings.file_format = "PNG"
+    try:
+        r.image_settings.color_mode = "RGB"
+    except Exception:
+        pass
+    return engine_set
+
+
+# ----------------------------------------------------------------- main build
+
+def build(plan, assets_dir):
+    scene = bpy.context.scene
+    world = bpy.data.worlds.new("World")
+    scene.world = world
+    try:
+        world.use_nodes = True
+    except Exception:
+        pass
+    bg = world.node_tree.nodes.get("Background") if world.node_tree else None
+    if bg:
+        bg.inputs["Color"].default_value = (0.01, 0.011, 0.014, 1)
+        bg.inputs["Strength"].default_value = 1.0
+
+    random.seed(plan.get("title", "story"))
+    shots = plan["shots"]
+    total = plan["total_frames"]
+    scene.frame_start, scene.frame_end = 1, total
+
+    # -- locations (plus the line-up room if a shot needs it)
+    loc_specs = {l["id"]: l for l in plan.get("locations", [])}
+    if any(s.get("shot") == "lineup" for s in shots):
+        loc_specs.setdefault("__lineup", {"id": "__lineup", "type": "lineup", "mood": "day"})
+    locs = {}
+    alarm_lights = []
+    for i, (lid, spec) in enumerate(loc_specs.items()):
+        L = Location(lid, spec.get("type", "apartment"), spec.get("mood", "night"), (i * SPACING, 0, 0))
+        build_set(L)
+        al = light_set(L)
+        if al:
+            alarm_lights.append(al)
+        locs[lid] = L
+    progress("blender", 15, "Sets built")
+
+    # -- props (static per location, so a clue seen early is in the same spot later)
+    props = {}
+    for p in plan.get("props", []):
+        L = locs.get(p.get("location")) or next(iter(locs.values()))
+        pos, slot = L.slot(p.get("place", "table"))
+        size = PROP_SIZES.get(p.get("type"), 0.3) * SCALE_UP
+        asset = find_asset(assets_dir, "props", p.get("id"), p.get("asset"), p.get("type"))
+        holder = empty(f"PROP_{p['id']}", L.p(*pos), L.root)
+        holder.location = Vector(pos)
+        if slot == "wall":
+            holder.rotation_euler = (0, 0, 0) if pos.y > D - 0.5 else (0, 0, math.radians(90) * (1 if pos.x < 0 else -1))
+            if p.get("type") not in ("painting", "clock"):
+                holder.location.z = 1.2
+        elif p.get("type") not in ("footprints", "chalk_outline"):
+            holder.rotation_euler = (0, 0, random.uniform(-0.4, 0.4))
+        root = None
+        if asset:
+            root = import_asset(asset, f"asset_{p['id']}", size)
+            if root:
+                root.parent = holder
+        if root is None:
+            root = build_prop(p.get("type", "evidence"), f"prop_{p['id']}", holder)
+        if p.get("type") in ("painting", "clock") and slot == "wall":
+            root.rotation_euler = (math.radians(0), 0, 0)
+            root.location = (0, 0.02, -0.25 * SCALE_UP)
+        props[p["id"]] = dict(holder=holder, root=root, size=size, location=L.id, on=[])
+    progress("blender", 25, "Props placed")
+
+    # -- shots
+    char_specs = {c["id"]: c for c in plan.get("characters", [])}
+    alarm_on = []
+    lineup_order = [c["id"] for c in plan.get("characters", [])]
+    for si, shot in enumerate(shots):
+        f0, f1 = shot["start_frame"], shot["end_frame"]
+        lid = "__lineup" if shot.get("shot") == "lineup" else shot.get("location")
+        L = locs.get(lid) or next(iter(locs.values()))
+        if L.mood == "alarm":
+            alarm_on.append((f0, f1))
+        door = L.p(*PLACES["door"]) if L.type not in ("alley", "lineup") else L.p(-3.6, 1.0)
+
+        # characters in this shot
+        appearances = shot.get("characters", [])
+        if shot.get("shot") == "lineup" and not appearances:
+            appearances = [{"id": cid, "action": "idle"} for cid in lineup_order]
+        positions = {}
+        for ai, a in enumerate(appearances):
+            if shot.get("shot") == "lineup":
+                n = len(appearances)
+                x = (ai - (n - 1) / 2) * (1.0 if n > 3 else 1.15)
+                positions[a["id"]] = L.p(x, 6.3, 0)
+            else:
+                pl = a.get("place", "center")
+                if pl in props and props[pl]["location"] == L.id:
+                    pp = world_pos(props[pl]["holder"])
+                    positions[a["id"]] = Vector((pp.x, pp.y - 0.75, 0))
+                else:
+                    positions[a["id"]] = L.p(*PLACES.get(pl, PLACES["center"]))
+
+        # focus point for the camera
+        focus_id = shot.get("focus")
+        if focus_id in props:
+            focus = world_pos(props[focus_id]["holder"]) + Vector((0, 0, props[focus_id]["size"] * 0.35))
+            size = props[focus_id]["size"]
+        elif focus_id in positions:
+            focus = positions[focus_id]
+            size = 1.8
+        elif positions:
+            focus = list(positions.values())[0]
+            size = 1.8
+        else:
+            focus = L.p(0, 4.0, 0.8)
+            size = 2.0
+        stype = shot.get("shot", "wide")
+        if stype in ("character", "medium", "portrait", "reveal", "face") and focus_id in props:
+            stype = "closeup"
+        if stype in ("closeup", "closeup_prop", "clue", "insert") and focus_id not in props and focus_id in positions:
+            stype = "character"
+
+        lens, p0, p1, t0, t1, dof = camera_moves(stype, focus, L.origin, size)
+        cam, target = make_camera(f"CAM_{si + 1:02d}", lens)
+        cam.location = p0
+        cam.keyframe_insert("location", frame=f0)
+        cam.location = p1
+        cam.keyframe_insert("location", frame=f1)
+        target.location = t0
+        target.keyframe_insert("location", frame=f0)
+        target.location = t1
+        target.keyframe_insert("location", frame=f1)
+        if dof:
+            cam.data.dof.use_dof = True
+            cam.data.dof.focus_object = target
+            cam.data.dof.aperture_fstop = dof[1]
+        if stype in ("reveal", "face", "character", "medium", "portrait"):
+            head = focus + Vector((0, 0, 1.5))
+            lights = [light(f"face_key_{si}", "AREA", head + Vector((0.8, -1.6, 0.5)), 0, (1, 0.9, 0.8), 1.2),
+                      light(f"face_rim_{si}", "AREA", head + Vector((-0.6, 1.2, 0.4)), 0,
+                            (1, 0.15, 0.12) if stype in ("reveal", "face") else (0.7, 0.8, 1.0), 1.0)]
+            for lo, energy in zip(lights, (60 if stype in ("reveal", "face") else 35, 90)):
+                c = lo.constraints.new("TRACK_TO")
+                c.target = target
+                c.track_axis = "TRACK_NEGATIVE_Z"
+                c.up_axis = "UP_Y"
+                lo.data.energy = 0
+                key(lo.data, "energy", max(1, f0 - 1), constant=True)
+                lo.data.energy = energy
+                key(lo.data, "energy", f0, constant=True)
+                lo.data.energy = 0
+                key(lo.data, "energy", f1 + 1, constant=True)
+        m = scene.timeline_markers.new(f"shot{si + 1}", frame=f0)
+        m.camera = cam
+        if si == 0:
+            scene.camera = cam
+
+        # characters
+        for a in appearances:
+            cid = a["id"]
+            spec = char_specs.get(cid, {"id": cid})
+            place = positions[cid]
+            asset = find_asset(assets_dir, "characters", cid, spec.get("asset"))
+            target_pos = None
+            tgt = a.get("target") or (focus_id if focus_id != cid else None)
+            if tgt in props:
+                target_pos = world_pos(props[tgt]["holder"])
+            elif tgt in positions and tgt != cid:
+                target_pos = positions[tgt]
+            if asset:
+                root = import_asset(asset, f"CHR_{cid}_{si}", float(spec.get("height", 1.75)), axis="height")
+                if root:
+                    rig_root = root
+                    set_interp("CONSTANT")
+                    rig_root.location = OFFSCREEN
+                    rig_root.keyframe_insert("location", frame=max(1, f0 - 1))
+                    rig_root.location = place
+                    rig_root.rotation_euler = (0, 0, face_angle(p1.x - place.x, p1.y - place.y) * 0.55)
+                    rig_root.keyframe_insert("location", frame=f0)
+                    rig_root.keyframe_insert("rotation_euler", frame=f0)
+                    rig_root.location = OFFSCREEN
+                    rig_root.keyframe_insert("location", frame=f1 + 1)
+                    set_interp("BEZIER")
+                    if cid in _as_list(shot.get("highlight")):
+                        add_outline(mesh_children(rig_root), [(f0, f1)], 0.02)
+                    continue
+            rig = Rig(f"CHR_{cid}_{si}", spec)
+            animate(rig, (a.get("action") or "idle").lower(), f0, f1, place, p1, target_pos,
+                    (L.p(L.chair[0], L.chair[1]).x, L.p(L.chair[0], L.chair[1]).y, L.chair[2]) if L.chair else None,
+                    door)
+            if cid in _as_list(shot.get("highlight")):
+                add_outline(mesh_children(rig.root), [(f0, f1)], 0.02)
+            if shot.get("shot") == "lineup":
+                white = material("lineup_label", "#e8e4dc", 0.6, emission="#e8e4dc", strength=0.6)
+                text(f"label_{cid}_{si}", spec.get("name", cid).upper(), place + Vector((0, 0.65, 2.15)), size=0.13, mat=white)
+
+        for h in _as_list(shot.get("highlight")):
+            if h in props:
+                props[h]["on"].append((f0, f1))
+        progress("blender", 25 + 55 * (si + 1) / len(shots), f"Shot {si + 1} of {len(shots)} set up")
+
+    # clue outlines
+    for pid, p in props.items():
+        if p["on"]:
+            add_outline(mesh_children(p["root"]), p["on"])
+
+    # alarm light pulses
+    for al in alarm_lights:
+        for (a, b) in alarm_on or [(1, total)]:
+            fr = a
+            on = True
+            while fr <= b:
+                al.data.energy = 900 if on else 40
+                al.data.keyframe_insert("energy", frame=fr)
+                fr += 12
+                on = not on
+    return scene
+
+
+def _as_list(v):
+    if v is None:
+        return []
+    if isinstance(v, (list, tuple)):
+        return list(v)
+    return [v]
+
+
+# ----------------------------------------------------------------- entry
+
+def main():
+    argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--plan", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--mode", default="final", choices=["final", "draft", "preview"])
+    ap.add_argument("--assets", default="")
+    ap.add_argument("--engine", default="")   # developer override, e.g. CYCLES or BLENDER_WORKBENCH
+    ap.add_argument("--save-blend", default="")
+    args = ap.parse_args(argv)
+
+    with open(args.plan, encoding="utf-8") as f:
+        plan = json.load(f)
+
+    progress("blender", 2, f"Blender {bpy.app.version_string}: building the scene")
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = build(plan, args.assets)
+    engine = configure_render(scene, plan, args.mode, args.engine)
+    if args.save_blend:
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(args.save_blend))
+    progress("blender", 100, "Scene ready")
+
+    os.makedirs(args.out, exist_ok=True)
+    started = time.time()
+    if args.mode == "preview":
+        stills = []
+        for i, shot in enumerate(plan["shots"]):
+            f = (shot["start_frame"] * 1 + shot["end_frame"] * 2) // 3
+            scene.frame_set(f)
+            path = os.path.join(args.out, f"shot_{i + 1:02d}.png")
+            scene.render.filepath = path
+            bpy.ops.render.render(write_still=True)
+            stills.append(path)
+            progress("preview", (i + 1) / len(plan["shots"]) * 100, f"Preview {i + 1} of {len(plan['shots'])}")
+        emit("done", stills=stills, engine=engine, seconds=round(time.time() - started, 1))
+        return
+
+    total = plan["total_frames"]
+    state = {"n": 0}
+
+    def on_frame(_scene, *_a):
+        state["n"] += 1
+        el = time.time() - started
+        left = el / state["n"] * (total - state["n"])
+        progress("render", state["n"] / total * 100,
+                 f"Rendering frame {state['n']} of {total} (about {int(left // 60)} min {int(left % 60)} s left)")
+
+    bpy.app.handlers.render_post.append(on_frame)
+    scene.render.filepath = os.path.join(args.out, "f_")
+    bpy.ops.render.render(animation=True)
+    emit("done", frames=total, engine=engine, seconds=round(time.time() - started, 1),
+         pattern=os.path.join(args.out, "f_%04d.png"))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        import traceback
+        warn(traceback.format_exc())
+        emit("error", message=f"Blender: {e}")
+        sys.exit(1)
