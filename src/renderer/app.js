@@ -11,7 +11,14 @@ const STORY_STAGES = [
   ['finish', 'Captions + music'],
 ];
 const PREVIEW_STAGES = [['blender', 'Preview stills']];
-const stagesFor = (job) => (job.kind !== 'story' ? STAGES : job.mode === 'preview' ? PREVIEW_STAGES : STORY_STAGES);
+const PROJECT_STAGES = [['voice', 'Voice + captions'], ['blender', 'Build Blender project']];
+const RENDER_PROJECT_STAGES = [['blender', 'Render your project'], ['finish', 'Captions + music']];
+const stagesFor = (job) =>
+  job.kind !== 'story' ? STAGES
+  : job.mode === 'preview' ? PREVIEW_STAGES
+  : job.mode === 'project' ? PROJECT_STAGES
+  : job.mode === 'render-project' ? RENDER_PROJECT_STAGES
+  : STORY_STAGES;
 
 let settings = {};
 const jobEls = new Map();
@@ -165,7 +172,7 @@ function renderJob(job) {
       : job.status === 'review'
       ? `${job.autoCount || 0} clips found automatically — let Claude double-check them:`
       : job.status === 'done'
-      ? job.stills ? job.message : job.count > 1 ? `Saved ${job.count} clips ✓` : 'Saved to your folder ✓'
+      ? job.stills || job.blend ? job.message : job.count > 1 ? `Saved ${job.count} clips ✓` : 'Saved to your folder ✓'
       : job.message || '';
 
   renderReview(el, job);
@@ -184,6 +191,20 @@ function renderJob(job) {
       b.onclick = () => window.api.showFile(job.file);
     }
     actions.appendChild(b);
+  }
+  if (job.status === 'done' && job.blend) {
+    const open = document.createElement('button');
+    open.className = 'ghost small-btn';
+    open.textContent = 'Open in Blender';
+    open.onclick = () => window.api.story.openBlender(job.blend);
+    const render = document.createElement('button');
+    render.className = 'gold small-btn';
+    render.textContent = 'Render final video';
+    render.onclick = async () => {
+      const res = await window.api.story.renderProject(job.projectDir, job.title);
+      if (!res.ok) alert(res.error);
+    };
+    actions.append(open, render);
   }
   if (job.status === 'done' && job.stills && job.scriptFile) {
     const b = document.createElement('button');
@@ -372,6 +393,7 @@ async function acceptIdea(idea) {
   $('#scriptReply').value = '';
   $('#scriptReport').classList.add('hidden');
   $('#makeRow').classList.add('hidden');
+  $('#projectRow').classList.add('hidden');
   showErr('#scriptErr', '');
   await copyWithFeedback($('#copyScript'), story.scriptPrompt);
   $('#scriptCard').scrollIntoView({ behavior: 'smooth' });
@@ -398,6 +420,7 @@ $('#checkScript').addEventListener('click', async () => {
     Music: ${settings.storyMusic ? (a.music.length ? esc(a.music.join(', ')) : 'none in your music folder') : 'off'}</div>`;
   $('#scriptReport').classList.remove('hidden');
   $('#makeRow').classList.remove('hidden');
+  $('#projectRow').classList.remove('hidden');
 });
 
 async function queueStory(mode) {
@@ -406,6 +429,11 @@ async function queueStory(mode) {
   if (!res.ok) showErr('#scriptErr', res.error);
 }
 $('#previewStory').addEventListener('click', () => queueStory('preview'));
+$('#makeProject').addEventListener('click', () => queueStory('project'));
+$('#renderSaved').addEventListener('click', async () => {
+  const res = await window.api.story.chooseProject();
+  if (!res.ok && !res.canceled) alert(res.error);
+});
 $('#makeStory').addEventListener('click', () => queueStory(settings.storyQuality || 'final'));
 
 async function findBlender(quiet) {

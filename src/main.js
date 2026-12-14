@@ -520,26 +520,40 @@ async function runStoryJob(job, settings) {
   const blender = detectBlender();
   if (!job.workDir || job.mode !== 'preview') job.workDir = path.join(P.work(), `story-${job.id}-${Date.now()}`);
   updateJob(job, {
-    status: 'working', step: job.mode === 'preview' ? 'blender' : 'voice', pct: null,
+    status: 'working', step: ['preview', 'render-project'].includes(job.mode) ? 'blender' : 'voice', pct: null,
     message: 'Starting', error: null,
   });
-  const args = [
-    'make',
-    '--script-file', job.scriptFile,
-    '--work-dir', job.workDir,
-    '--out-dir', settings.outDir,
-    '--models-dir', P.models(),
-    '--assets-dir', settings.assetsDir || '',
-    '--blender', blender,
-    '--settings', JSON.stringify(settings),
-    '--mode', job.mode,
-  ];
+  const args = job.mode === 'render-project'
+    ? [
+        'render-project',
+        '--project-dir', job.projectDir,
+        '--models-dir', P.models(),
+        '--assets-dir', settings.assetsDir || '',
+        '--blender', blender,
+        '--settings', JSON.stringify(settings),
+      ]
+    : [
+        'make',
+        '--script-file', job.scriptFile,
+        '--work-dir', job.workDir,
+        '--out-dir', settings.outDir,
+        '--models-dir', P.models(),
+        '--assets-dir', settings.assetsDir || '',
+        '--blender', blender,
+        '--settings', JSON.stringify(settings),
+        '--mode', job.mode,
+      ];
   try {
     const res = await runEngine(args, {
       script: P.storyScript(),
       onProgress: (m) => updateJob(job, { step: m.step === 'model' ? 'voice' : m.step, pct: m.pct, message: m.message }),
     });
-    if (res.preview) {
+    if (res.project) {
+      updateJob(job, {
+        status: 'done', blend: res.blend, projectDir: res.projectDir, folder: res.folder, title: res.title,
+        message: 'Blender project saved. Open it, change anything you like, save, close Blender, then press Render final video.',
+      });
+    } else if (res.preview) {
       updateJob(job, {
         status: 'done', message: `Preview ready: ${res.stills.length} shots, about ${res.seconds} s`,
         stills: res.stills.map(imageData).filter(Boolean), title: (res.title || job.title) + ' (preview)',
@@ -610,6 +624,36 @@ ipcMain.handle('story:templates', async () => {
   const res = await storyCall(['templates', '--assets-dir', loadSettings().assetsDir, '--blender', blender]);
   if (res.ok && res.folder) shell.openPath(res.folder);
   return res;
+});
+function queueProjectRender(projectDir, title) {
+  const job = {
+    id: nextId++, kind: 'story', mode: 'render-project', projectDir,
+    url: 'Render of your Blender project', title: title || 'Blender project', status: 'queued', message: 'Waiting',
+  };
+  jobs.push(job);
+  send('job:update', { ...job });
+  runQueue();
+  return { ok: true, id: job.id };
+}
+ipcMain.handle('story:renderProject', (_e, projectDir, title) => {
+  if (!detectBlender()) return { ok: false, error: "Blender wasn't found. Press 'Find' next to Blender." };
+  return queueProjectRender(projectDir, title);
+});
+ipcMain.handle('story:chooseProject', async () => {
+  if (!detectBlender()) return { ok: false, error: "Blender wasn't found. Press 'Find' next to Blender." };
+  const r = await dialog.showOpenDialog(win, {
+    title: "Pick the story's folder (inside 3D Stories)",
+    defaultPath: path.join(loadSettings().outDir, '3D Stories'),
+    properties: ['openDirectory'],
+  });
+  if (r.canceled || !r.filePaths[0]) return { ok: false, canceled: true };
+  return queueProjectRender(r.filePaths[0], path.basename(r.filePaths[0]));
+});
+ipcMain.handle('blender:open', (_e, file) => {
+  const exe = detectBlender();
+  if (!exe || !file || !fs.existsSync(file)) return false;
+  spawn(exe, [file], { detached: true, stdio: 'ignore', windowsHide: false }).unref();
+  return true;
 });
 ipcMain.handle('assets:open', () => {
   const dir = loadSettings().assetsDir;

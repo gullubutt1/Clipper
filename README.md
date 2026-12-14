@@ -47,6 +47,9 @@ Every effect can be switched off in 3D Stories settings.
 
 **Your own sets (BlenderKit and so on).** Press **Make set templates**. Blender writes one starter `.blend` per set type into `sets/_templates`. Open one, dress it with BlenderKit furniture and materials, and keep the named empties: `place_left`/`place_center`/… are where characters stand, `slot_table`/`slot_wall`/`slot_shelf` are where clue props go, plus `chair`, `lamp` and `door`. Save it as `sets/office.blend` (or `museum.blend` and so on) in your assets folder. From then on, every story set in an office uses your set, with your lights. Optionally, put a `materials.blend` in the assets folder with materials named `floor_*`, `wall_*`, `wood_*` or `metal_*`, and they replace the downloaded textures on the built-in sets.
 
+**Edit in Blender before rendering.** After **Check script**, press **Make Blender project**. The app records the voiceover, times every shot, writes the captions and saves the whole scene as a `.blend` file in `3D Stories/<date>_<title>/project/`, with textures packed and the narration on Blender's timeline so you can hear it while you work. Press **Open in Blender**, change any materials, textures, lights, models or camera details, save, and close Blender. Then press **Render final video**. The app renders your edited file and adds the voice, captions, title text, music and colour grade. For projects made in an earlier session, use **Render a saved project…** in settings and pick the story's folder.
+Change what you like, but keep the frame count: the app always renders frames 1 to the end at 30 fps so the picture stays in sync with the voice.
+
 **You need:** Blender 4.2 or newer (5.x recommended) installed normally. The app finds it in `C:\Program Files\Blender Foundation`, or you can choose `blender.exe` yourself. An NVIDIA GPU makes rendering much faster.
 
 **Your own models and music (optional).** Press **Open** next to *Your 3D models and music*:

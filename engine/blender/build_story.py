@@ -1657,6 +1657,10 @@ def main():
     ap.add_argument("--assets", default="")
     ap.add_argument("--engine", default="")   # developer override, e.g. CYCLES or BLENDER_WORKBENCH
     ap.add_argument("--save-blend", default="")
+    ap.add_argument("--build-only", action="store_true")      # save an editable project, don't render
+    ap.add_argument("--sound", default="")                    # narration to put on the project's timeline
+    ap.add_argument("--render-existing", action="store_true") # render a saved (edited) project
+    ap.add_argument("--blend", default="")
     args = ap.parse_args(argv)
 
     if args.template:
@@ -1667,10 +1671,17 @@ def main():
     with open(args.plan, encoding="utf-8") as f:
         plan = json.load(f)
 
+    if args.render_existing:
+        render_existing(args, plan)
+        return
+
     progress("blender", 2, f"Blender {bpy.app.version_string}: building the scene")
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = build(plan, args.assets)
     engine = configure_render(scene, plan, args.mode, args.engine)
+    if args.build_only:
+        save_project(scene, args)
+        return
     if args.save_blend:
         bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(args.save_blend))
     progress("blender", 100, "Scene ready")
@@ -1705,6 +1716,69 @@ def main():
     bpy.ops.render.render(animation=True)
     emit("done", frames=total, engine=engine, seconds=round(time.time() - started, 1),
          pattern=os.path.join(args.out, "f_%04d.png"))
+
+
+def save_project(scene, args):
+    """Save an editable project: narration on the timeline, textures packed inside the file."""
+    scene["reelstudio_frames"] = scene.frame_end
+    if args.sound and os.path.exists(args.sound):
+        try:
+            se = scene.sequence_editor_create()
+            strips = getattr(se, "strips", None) or getattr(se, "sequences")
+            strips.new_sound("Narration", os.path.abspath(args.sound), 1, 1)
+        except Exception as e:
+            warn(f"Narration not added to the timeline: {e}")
+    try:
+        scene.render.use_sequencer = False   # the timeline sound is only there to help you edit
+    except Exception:
+        pass
+    try:
+        bpy.ops.file.pack_all()
+    except Exception as e:
+        warn(f"Couldn't pack textures: {e}")
+    scene.render.filepath = os.path.join(os.path.dirname(os.path.abspath(args.save_blend)), "frames", "f_")
+    os.makedirs(os.path.dirname(os.path.abspath(args.save_blend)), exist_ok=True)
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(args.save_blend), compress=True)
+    emit("done", blend=os.path.abspath(args.save_blend), frames=scene.frame_end)
+
+
+def render_existing(args, plan):
+    """Render the user's edited project. Frame range and fps are forced back to the plan,
+    so the picture stays in sync with the voice and captions."""
+    if args.blend:
+        bpy.ops.wm.open_mainfile(filepath=os.path.abspath(args.blend))
+    scene = bpy.context.scene
+    total = int(plan["total_frames"])
+    if scene.frame_end != total or scene.frame_start != 1 or scene.render.fps != FPS:
+        warn("Frame range or fps was changed in the project; resetting it to match the voiceover.")
+    scene.frame_start, scene.frame_end = 1, total
+    scene.render.fps = FPS
+    scene.render.fps_base = 1.0
+    try:
+        scene.render.use_sequencer = False
+    except Exception:
+        pass
+    scene.render.image_settings.file_format = "PNG"
+    try:
+        scene.render.image_settings.color_mode = "RGB"
+    except Exception:
+        pass
+    os.makedirs(args.out, exist_ok=True)
+    scene.render.filepath = os.path.join(args.out, "f_")
+    started = time.time()
+    state = {"n": 0}
+
+    def on_frame(_scene, *_a):
+        state["n"] += 1
+        el = time.time() - started
+        left = el / state["n"] * (total - state["n"])
+        progress("render", state["n"] / total * 100,
+                 f"Rendering frame {state['n']} of {total} (about {int(left // 60)} min {int(left % 60)} s left)")
+
+    bpy.app.handlers.render_post.append(on_frame)
+    progress("blender", 1, f"Rendering your project with {scene.render.engine}")
+    bpy.ops.render.render(animation=True)
+    emit("done", frames=total, engine=scene.render.engine, seconds=round(time.time() - started, 1))
 
 
 if __name__ == "__main__":

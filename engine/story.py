@@ -691,12 +691,12 @@ def build_timeline(script, durations):
 
 # ================================================================= Blender
 
-def run_blender(blender, plan_path, out_dir, mode, assets_dir):
+def run_blender(blender, plan_path, out_dir, mode, assets_dir, extra=None):
     if not blender or not os.path.exists(blender):
         raise RuntimeError("Blender wasn't found. In 3D Stories settings, press 'Find Blender' or choose "
                            "blender.exe (Blender 4.2 or newer).")
     cmd = [blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", BLENDER_SCRIPT, "--",
-           "--plan", plan_path, "--out", out_dir, "--mode", mode, "--assets", assets_dir or ""]
+           "--plan", plan_path, "--out", out_dir, "--mode", mode, "--assets", assets_dir or ""] + (extra or [])
     log("Running: " + " ".join(cmd))
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          encoding="utf-8", errors="replace", bufsize=1)
@@ -894,37 +894,37 @@ def cmd_templates(a):
     emit("done", folder=out)
 
 
-def cmd_make(a):
-    settings = json.loads(a.settings or "{}")
-    with open(a.script_file, encoding="utf-8") as f:
-        script = json.load(f)
-    script, _ = normalize_script(script)
-    os.makedirs(a.work_dir, exist_ok=True)
-    mode = a.mode
+def _story_folder(out_dir, title):
+    date = dt.date.today().isoformat()
+    base = os.path.join(out_dir, "3D Stories")
+    folder = unique_path(base, f"{date}_{safe_name(title)}", "")
+    os.makedirs(folder, exist_ok=True)
+    return folder
 
-    # 1. voice ------------------------------------------------------------
+
+def prepare(a, settings, script, work, mode):
+    """Voice, timing, looks, Blender plan and captions. Everything is saved in `work`
+    (state.json) so a saved Blender project can be rendered later."""
+    import numpy as np
+    os.makedirs(work, exist_ok=True)
     shots = script["shots"]
+    sr = 24000
     if mode == "preview":
         durations = [len(s["narration"].split()) / WORDS_PER_SECOND for s in shots]
+        clips = None
     else:
-        import numpy as np
         progress("voice", 0, "Loading the narrator voice")
         kokoro = load_voice(a.models_dir)
         voice = settings.get("storyVoice") or "am_michael"
         speed = float(settings.get("storySpeed") or 1.05)
-        clips, durations, sr = [], [], 24000
+        clips, durations = [], []
         for i, s in enumerate(shots):
-            if s["narration"]:
-                samples, sr = speak(kokoro, s["narration"], voice, speed)
-            else:
-                samples = np.zeros(0, dtype="float32")
+            samples = speak(kokoro, s["narration"], voice, speed)[0] if s["narration"] else np.zeros(0, "float32")
             clips.append(samples)
             durations.append(len(samples) / sr)
             progress("voice", (i + 1) / len(shots) * 100, f"Recording line {i + 1} of {len(shots)}")
-
     timed, total = build_timeline(script, durations)
 
-    # 2. Blender ----------------------------------------------------------
     fx = {"fog": settings.get("storyFog", True), "glow": settings.get("storyGlow", True),
           "motion_blur": settings.get("storyMotionBlur", True),
           "handheld": 1.0 if settings.get("storyHandheld", True) else 0.0}
@@ -934,56 +934,45 @@ def cmd_make(a):
     plan = dict(script, shots=timed, total_frames=int(round(total * FPS)), fx=fx, surfaces=surfaces, hdri=hdri,
                 samples=int(settings.get("storySamples", 48)),
                 resolution_percent=settings.get("storyTestPercent"), samples_override=settings.get("storyTestSamples"))
-    plan_path = os.path.join(a.work_dir, "plan.json")
+    plan_path = os.path.join(work, "plan.json")
     with open(plan_path, "w", encoding="utf-8") as f:
         json.dump(plan, f, ensure_ascii=False, indent=1)
-
+    state = {"script": script, "timed": timed, "total": total, "durations": durations, "used": used,
+             "plan": plan_path, "wav": None, "ass": None}
     if mode == "preview":
-        out = os.path.join(a.work_dir, "stills")
-        shutil.rmtree(out, ignore_errors=True)
-        progress("blender", None, "Building the 3D scene")
-        res = run_blender(a.blender, plan_path, out, "preview", a.assets_dir)
-        emit("done", preview=True, stills=res.get("stills", []), title=script["title"],
-             shots=[s["narration"] for s in timed], seconds=round(total))
-        return
+        return state
 
-    # narration track on the timeline
-    import numpy as np
     track = np.zeros(int((total + 0.5) * sr), dtype="float32")
     for s, samples in zip(timed, clips):
         at = int(s["audio_at"] * sr)
         track[at:at + len(samples)] += samples[:max(0, len(track) - at)]
-    wav = os.path.join(a.work_dir, "narration.wav")
+    wav = os.path.join(work, "narration.wav")
     write_wav(wav, track, sr)
+    state["wav"] = wav
 
-    frames_dir = os.path.join(a.work_dir, "frames")
-    shutil.rmtree(frames_dir, ignore_errors=True)
-    progress("blender", None, "Building the 3D scene")
-    run_blender(a.blender, plan_path, frames_dir, "draft" if mode == "draft" else "final", a.assets_dir)
-
-    # 3. captions + finish -----------------------------------------------
-    progress("finish", None, "Timing the captions")
+    progress("voice", None, "Timing the captions")
     words = []
     for s, d in zip(timed, durations):
         if s["narration"]:
             words += proportional_words(s["narration"], s["audio_at"], s["audio_at"] + d)
     if words and settings.get("storyAlign", True):
         words = align_with_whisper(wav, words, a.models_dir, settings.get("model", "small"))
-    ass_name = None
     if settings.get("captions", True) and words:
-        ass_name = "story.ass"
-        with open(os.path.join(a.work_dir, ass_name), "w", encoding="utf-8") as f:
+        with open(os.path.join(work, "story.ass"), "w", encoding="utf-8") as f:
             f.write(story_ass(words, timed, settings))
+        state["ass"] = "story.ass"
+    with open(os.path.join(work, "state.json"), "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=1)
+    return state
 
-    date = dt.date.today().isoformat()
-    base = os.path.join(a.out_dir, "3D Stories")
-    folder = unique_path(base, f"{date}_{safe_name(script['title'])}", "")
-    os.makedirs(folder, exist_ok=True)
-    out_path = os.path.join(folder, safe_name(script["title"]) + ".mp4")
-    music = choose_music(a.assets_dir, script) if settings.get("storyMusic", True) else None
-    compose(None, a.work_dir, os.path.join(frames_dir, "f_%04d.png"), wav, music, ass_name, timed, total,
+
+def finish_video(state, work, frames_dir, folder, settings, assets_dir):
+    script, timed, total = state["script"], state["timed"], state["total"]
+    out_path = unique_path(folder, safe_name(script["title"]), ".mp4")
+    music = choose_music(assets_dir, script) if settings.get("storyMusic", True) else None
+    compose(None, work, os.path.join(frames_dir, "f_%04d.png"), state["wav"], music, state.get("ass"), timed, total,
             out_path, dict(settings, _locations=script["locations"]))
-
+    used = state.get("used") or []
     with open(os.path.join(folder, "upload_info.txt"), "w", encoding="utf-8") as f:
         f.write(f"TITLE\n{script['youtube_title'] or script['title']}\n\n"
                 f"DESCRIPTION\n{script['description']}\n\n{' '.join(script['hashtags'])}\n\n"
@@ -994,11 +983,83 @@ def cmd_make(a):
                 + "\n".join(f"{i + 1:02d}. [{s['shot']}] {s['narration']}" for i, s in enumerate(timed)) + "\n")
     with open(os.path.join(folder, "script.json"), "w", encoding="utf-8") as f:
         json.dump(script, f, ensure_ascii=False, indent=1)
-
     progress("finish", 100, "Saved")
+    return out_path
+
+
+def cmd_make(a):
+    settings = json.loads(a.settings or "{}")
+    with open(a.script_file, encoding="utf-8") as f:
+        script, _ = normalize_script(json.load(f))
+    mode = a.mode
+
+    if mode == "preview":
+        state = prepare(a, settings, script, a.work_dir, mode)
+        out = os.path.join(a.work_dir, "stills")
+        shutil.rmtree(out, ignore_errors=True)
+        progress("blender", None, "Building the 3D scene")
+        res = run_blender(a.blender, state["plan"], out, "preview", a.assets_dir)
+        emit("done", preview=True, stills=res.get("stills", []), title=script["title"],
+             shots=[s["narration"] for s in state["timed"]], seconds=round(state["total"]))
+        return
+
+    if mode == "project":
+        # Build and save an editable Blender project; render later with render-project.
+        folder = _story_folder(a.out_dir, script["title"])
+        work = os.path.join(folder, "project")
+        state = prepare(a, settings, script, work, mode)
+        blend = os.path.join(work, safe_name(script["title"]) + ".blend")
+        progress("blender", None, "Building the Blender project")
+        run_blender(a.blender, state["plan"], os.path.join(work, "frames"), "final", a.assets_dir,
+                    extra=["--save-blend", blend, "--build-only", "--sound", state["wav"] or ""])
+        state["blend"] = blend
+        with open(os.path.join(work, "state.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=1)
+        progress("blender", 100, "Project saved")
+        emit("done", project=True, blend=blend, projectDir=work, folder=folder, title=script["title"],
+             seconds=round(state["total"]))
+        return
+
+    state = prepare(a, settings, script, a.work_dir, mode)
+    frames_dir = os.path.join(a.work_dir, "frames")
+    shutil.rmtree(frames_dir, ignore_errors=True)
+    progress("blender", None, "Building the 3D scene")
+    run_blender(a.blender, state["plan"], frames_dir, "draft" if mode == "draft" else "final", a.assets_dir)
+    folder = _story_folder(a.out_dir, script["title"])
+    out_path = finish_video(state, a.work_dir, frames_dir, folder, settings, a.assets_dir)
     if not settings.get("keepWorkFiles"):
         shutil.rmtree(a.work_dir, ignore_errors=True)
     emit("done", file=out_path, files=[out_path], folder=folder, count=1, title=script["title"])
+
+
+def cmd_render_project(a):
+    """Render a saved (and maybe edited) Blender project, then add voice, captions and music."""
+    settings = json.loads(a.settings or "{}")
+    work = a.project_dir
+    state_path = os.path.join(work, "state.json")
+    if not os.path.exists(state_path):
+        # they may have picked the story folder instead of its project folder
+        if os.path.exists(os.path.join(work, "project", "state.json")):
+            work = os.path.join(work, "project")
+            state_path = os.path.join(work, "state.json")
+        else:
+            raise RuntimeError("That folder isn't a Reel Studio Blender project (no state.json). Pick the story's "
+                               "folder from '3D Stories'.")
+    with open(state_path, encoding="utf-8") as f:
+        state = json.load(f)
+    blend = state.get("blend")
+    if not blend or not os.path.exists(blend):
+        raise RuntimeError("The .blend file in this project is missing. Keep it in the project folder with its "
+                           "original name.")
+    frames_dir = os.path.join(work, "frames")
+    shutil.rmtree(frames_dir, ignore_errors=True)
+    progress("blender", None, "Opening your Blender project")
+    run_blender(a.blender, state["plan"], frames_dir, "final", a.assets_dir,
+                extra=["--render-existing", "--blend", blend])
+    folder = os.path.dirname(work)
+    out_path = finish_video(state, work, frames_dir, folder, settings, a.assets_dir)
+    shutil.rmtree(frames_dir, ignore_errors=True)
+    emit("done", file=out_path, files=[out_path], folder=folder, count=1, title=state["script"]["title"])
 
 
 def main():
@@ -1033,12 +1094,18 @@ def main():
     s.add_argument("--assets-dir", default="")
     s.add_argument("--blender", default="")
     s.add_argument("--settings", default="{}")
-    s.add_argument("--mode", choices=["preview", "draft", "final"], default="final")
+    s.add_argument("--mode", choices=["preview", "draft", "final", "project"], default="final")
+    s = sub.add_parser("render-project")
+    s.add_argument("--project-dir", required=True)
+    s.add_argument("--models-dir", default="")
+    s.add_argument("--assets-dir", default="")
+    s.add_argument("--blender", default="")
+    s.add_argument("--settings", default="{}")
     a = ap.parse_args()
     handlers = {"ideas-prompt": cmd_ideas_prompt, "parse-ideas": cmd_parse_ideas, "record": cmd_record,
                 "script-prompt": cmd_script_prompt, "parse-script": cmd_parse_script,
                 "voice-setup": cmd_voice_setup, "make": cmd_make,
-                "templates": cmd_templates}
+                "templates": cmd_templates, "render-project": cmd_render_project}
     try:
         handlers[a.command](a)
     except SystemExit:
