@@ -184,6 +184,9 @@
             <button id="previewStory" class="ghost">Preview shots (about 1–2 min)</button>
             <button id="makeStory" class="gold big">Make video</button>
           </div>
+          <div class="row hidden" id="projectRow">
+            <button id="makeProject" class="ghost">Make Blender project (edit it first, then render)</button>
+          </div>
         </div>
 
         <div class="card settings">
@@ -199,6 +202,11 @@
             <code id="assetsDir"></code>
             <button id="openAssets" class="ghost">Open</button>
             <button id="changeAssets" class="ghost">Change</button>
+          </div>
+          <div class="row tight">
+            <button id="makeTemplates" class="ghost small-btn">Make set templates (for BlenderKit sets)</button>
+            <button id="renderSaved" class="ghost small-btn">Render a saved project…</button>
+            <span id="templatesMsg" class="muted small"></span>
           </div>
           <div class="grid">
             <label>Narrator voice
@@ -227,11 +235,17 @@
               </select>
             </label>
             <label class="check"><input type="checkbox" data-key="storyMusic" /> Background music from my music folder</label>
+            <label class="check"><input type="checkbox" data-key="storyTextures" /> Real textures + lighting (Poly Haven, free)</label>
+            <label class="check"><input type="checkbox" data-key="storyFog" /> Atmosphere fog and light beams</label>
+            <label class="check"><input type="checkbox" data-key="storyGlow" /> Glow on lights and clues</label>
+            <label class="check"><input type="checkbox" data-key="storyMotionBlur" /> Motion blur</label>
+            <label class="check"><input type="checkbox" data-key="storyHandheld" /> Handheld camera feel</label>
+            <label class="check"><input type="checkbox" data-key="storyGrade" /> Cinematic colour grade</label>
             <label class="wide">Channel niche (Claude writes ideas for this)
               <input type="text" data-key="storyNiche" placeholder="e.g. crime stories where the last second reveals a robber or murderer nobody expected" />
             </label>
           </div>
-          <p class="muted small">Captions use your caption settings from the Clips tab. Drop your own models in the assets folder (e.g. <i>characters/guard.glb</i>, <i>props/keycard.glb</i>) and music in <i>music/</i>. Anything missing is built from simple shapes.</p>
+          <p class="muted small">Captions use your caption settings from the Clips tab. Drop your own models in the assets folder (e.g. <i>characters/guard.glb</i>, <i>props/keycard.glb</i>) and music in <i>music/</i>. Anything missing is built from simple shapes. To use your own BlenderKit sets: press <b>Make set templates</b>, open one in Blender, dress it, keep the named empties, and save it as <i>sets/office.blend</i> (etc.).</p>
         </div>
       </div>
     </section>
