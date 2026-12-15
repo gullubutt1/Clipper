@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('api', {
     parseScript: (reply) => ipcRenderer.invoke('story:parseScript', reply),
     make: (scriptFile, mode, title) => ipcRenderer.invoke('story:make', scriptFile, mode, title),
     templates: () => ipcRenderer.invoke('story:templates'),
+    makeMany: (items, mode) => ipcRenderer.invoke('story:makeMany', items, mode),
     renderProject: (dir, title) => ipcRenderer.invoke('story:renderProject', dir, title),
     chooseProject: () => ipcRenderer.invoke('story:chooseProject'),
     openBlender: (file) => ipcRenderer.invoke('blender:open', file),

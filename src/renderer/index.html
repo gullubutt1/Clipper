@@ -161,6 +161,10 @@
             <div class="btns"><button class="gold small-btn" id="showIdeas">Show ideas</button></div>
           </div>
           <div id="ideasList" class="ideas"></div>
+          <div class="row hidden" id="batchRow">
+            <button id="batchScripts" class="gold">Write scripts for the picked ideas (batch)</button>
+            <span class="muted small" id="batchCount"></span>
+          </div>
         </div>
 
         <div class="card hidden" id="scriptCard">
@@ -183,6 +187,10 @@
           <div class="row hidden" id="makeRow">
             <button id="previewStory" class="ghost">Preview shots (about 1–2 min)</button>
             <button id="makeStory" class="gold big">Make video</button>
+          </div>
+          <div class="row hidden" id="batchMakeRow">
+            <button id="batchPreview" class="ghost">Preview all</button>
+            <button id="batchMake" class="gold big">Make all videos</button>
           </div>
           <div class="row hidden" id="projectRow">
             <button id="makeProject" class="ghost">Make Blender project (edit it first, then render)</button>
@@ -242,6 +250,19 @@
               </select>
             </label>
             <label class="check"><input type="checkbox" data-key="storyMusic" /> Background music from my music folder</label>
+            <label>Generated suspense music
+              <select data-key="storyGenMusic">
+                <option value="auto">When my music folder is empty</option>
+                <option value="always">Always</option>
+                <option value="off">Never</option>
+              </select>
+            </label>
+            <label class="check"><input type="checkbox" data-key="storyCharVoices" /> Characters speak their lines in their own voices</label>
+            <label class="check"><input type="checkbox" data-key="storySmartCaptions" /> Smart captions (clue words and names coloured, move away from the subject)</label>
+            <label class="check"><input type="checkbox" data-key="storyTransitions" /> Transitions (dip, zoom, glitch for time jumps)</label>
+            <label class="check"><input type="checkbox" data-key="storyProgress" /> Progress bar at the top</label>
+            <label class="check"><input type="checkbox" data-key="storyLoop" /> Seamless loop ending</label>
+            <label class="check"><input type="checkbox" data-key="storyNameTags" /> Name tags on people</label>
             <label class="check"><input type="checkbox" data-key="storyTextures" /> Real textures + lighting (Poly Haven, free)</label>
             <label class="check"><input type="checkbox" data-key="storyFog" /> Atmosphere fog and light beams</label>
             <label class="check"><input type="checkbox" data-key="storyGlow" /> Glow on lights and clues</label>

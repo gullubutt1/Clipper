@@ -62,6 +62,18 @@ Change what you like, but keep the frame count: the app always renders frames 1 
 - **Camera moves.** Every shot gets a smooth, eased move that suits it: push in, pull out, orbit, pan, tilt (from the feet up), crane up or down, sideways slide, overhead rotation, or follow (tracking someone who walks in). Consecutive shots never repeat a move, moves shrink for close-ups so the subject stays in frame, and the shot before the reveal ends on a whip-pan. Claude can choose a `move` per shot; otherwise the app picks one. "Camera movement" in settings can be Calm, Normal or Dynamic.
 - **Readable reveal.** The culprit's name wraps and resizes to always fit the screen.
 
+**More story tools (v0.8).**
+- **More sets:** hallway (doors 4A and 4B), bedroom, hotel room, street with a parked car, stairwell, and the building outside at night, on top of the original seven.
+- **Weather and the outside world:** apartments, bedrooms, hotels, studies and kitchens have a window onto a night skyline. A location can be `rain` (streaks on the window or across the street, plus rain sound) or `storm` (also lightning flashes timed with thunder).
+- **Dramatic lights:** per shot, `"lights": "flicker"` makes the lights stutter, and `"blackout"` cuts the power a third of the way in (lamps, ceiling panel and sconces). `"police": true` flashes red and blue light through the window.
+- **Transitions:** dip through black when the story changes place, an RGB-split glitch for time jumps, zoom-throughs, and full-screen time cards such as "NEXT MORNING" (`"card"`). The script can choose a transition per shot.
+- **Character voices:** a shot's `"lines"` are spoken by that character in their own voice (matched to man/woman and young/old, never the narrator's), the character talks on screen, and their name appears above the caption.
+- **Generated suspense music:** a drone, a ticking pulse that speeds up toward the reveal, and a dark chord after it. It's used when your music folder is empty, or always if you choose.
+- **Smart captions:** clue words in orange and names in yellow, and captions move to the top when the subject is low in the frame.
+- **Progress bar and loop:** a thin red bar fills across the top, and the last half-second fades into the first frame so replays feel continuous. The prompt asks Claude to make the last line lead back into the first.
+- **Batch mode:** tick "Pick for batch" on several ideas, get all their scripts from Claude in one paste, then use "Make all videos". The queue renders them one after another, and the computer is kept awake while it does.
+- **Name tags on people** are off by default; the script can ask for one with `"tag": true`, or you can switch them on in settings.
+
 **You need:** Blender 4.2 or newer (5.x recommended) installed normally. The app finds it in `C:\Program Files\Blender Foundation`, or you can choose `blender.exe` yourself. An NVIDIA GPU makes rendering much faster.
 
 **Your own models and music (optional).** Press **Open** next to *Your 3D models and music*:

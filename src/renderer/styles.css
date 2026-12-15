@@ -186,3 +186,5 @@ h2 { margin: 0; font: 700 24px var(--serif); }
 .stills img.big { grid-column: 1 / -1; cursor: zoom-out; }
 
 .row.tight { margin: -4px 0 12px; align-items: center; }
+
+.idea .pick { margin-left: auto; font-size: 12px; color: var(--ivory-dim); display: flex; align-items: center; gap: 6px; }

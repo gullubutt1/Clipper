@@ -304,7 +304,7 @@ document.querySelectorAll('.tab').forEach((t) =>
 
 // ------------------------------------------------------------ 3D stories
 
-const story = { ideas: [], idea: null, scriptPrompt: '', scriptFile: '', script: null };
+const story = { ideas: [], idea: null, scriptPrompt: '', scriptFile: '', script: null, batch: null };
 const esc = (t) => String(t ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 function showErr(id, msg) {
@@ -365,8 +365,13 @@ function renderIdeas() {
       <div class="btns">
         <button class="gold small-btn accept">Accept</button>
         <button class="ghost small-btn reject">Reject</button>
+        <label class="check pick"><input type="checkbox" ${idea.picked ? 'checked' : ''} /> Pick for batch</label>
       </div>`;
     d.querySelector('.accept').onclick = () => acceptIdea(idea);
+    d.querySelector('.pick input').onchange = (e) => {
+      idea.picked = e.target.checked;
+      updateBatchRow();
+    };
     d.querySelector('.reject').onclick = async () => {
       idea.rejected = true;
       await window.api.story.record(idea, 'rejected');
@@ -379,6 +384,35 @@ function renderIdeas() {
     list.appendChild(d);
   }
 }
+
+function updateBatchRow() {
+  const picked = story.ideas.filter((i) => i.picked && !i.rejected);
+  $('#batchRow').classList.toggle('hidden', picked.length < 2);
+  $('#batchCount').textContent = picked.length >= 2 ? `${picked.length} ideas picked` : '';
+}
+
+$('#batchScripts').addEventListener('click', async () => {
+  const picked = story.ideas.filter((i) => i.picked && !i.rejected);
+  if (picked.length < 2) return;
+  for (const i of picked) await window.api.story.record(i, 'accepted');
+  const res = await window.api.story.scriptPrompt(picked.map(({ picked: _p, rejected: _r, ...rest }) => rest));
+  if (!res.ok) return showErr('#scriptErr', res.error);
+  story.scriptPrompt = res.prompt;
+  story.idea = null;
+  story.ideas = story.ideas.filter((i) => !i.picked);
+  renderIdeas();
+  updateBatchRow();
+  $('#scriptCard').classList.remove('hidden');
+  $('#chosenIdea').innerHTML = `<b>Batch: ${picked.length} stories</b>${picked.map((i) => esc(i.title)).join(' · ')}`;
+  $('#scriptReply').value = '';
+  $('#scriptReport').classList.add('hidden');
+  $('#makeRow').classList.add('hidden');
+  $('#projectRow').classList.add('hidden');
+  $('#batchMakeRow').classList.add('hidden');
+  showErr('#scriptErr', '');
+  await copyWithFeedback($('#copyScript'), story.scriptPrompt);
+  $('#scriptCard').scrollIntoView({ behavior: 'smooth' });
+});
 
 async function acceptIdea(idea) {
   await window.api.story.record(idea, 'accepted');
@@ -394,6 +428,8 @@ async function acceptIdea(idea) {
   $('#scriptReport').classList.add('hidden');
   $('#makeRow').classList.add('hidden');
   $('#projectRow').classList.add('hidden');
+  $('#batchMakeRow').classList.add('hidden');
+  story.batch = null;
   showErr('#scriptErr', '');
   await copyWithFeedback($('#copyScript'), story.scriptPrompt);
   $('#scriptCard').scrollIntoView({ behavior: 'smooth' });
@@ -406,6 +442,21 @@ $('#checkScript').addEventListener('click', async () => {
   const res = await window.api.story.parseScript(reply);
   if (!res.ok) return showErr('#scriptErr', res.error);
   showErr('#scriptErr', '');
+  if (res.batch) {
+    story.batch = res.batch.filter((b) => b.scriptFile);
+    story.scriptFile = '';
+    $('#scriptReport').innerHTML = `<h4>${story.batch.length} stories ready</h4>` + res.batch.map((b) => b.error
+      ? `<div class="warn">⚠ ${esc(b.error)}</div>`
+      : `<div style="margin:6px 0"><b>${esc(b.script.title)}</b> · ${b.report.shots} shots · about ${b.report.seconds} s` +
+        `${(b.warnings || []).length ? ` · <span class="warn">${b.warnings.length} warning(s)</span>` : ''}</div>`).join('');
+    $('#scriptReport').classList.remove('hidden');
+    $('#makeRow').classList.add('hidden');
+    $('#projectRow').classList.add('hidden');
+    $('#batchMakeRow').classList.remove('hidden');
+    return;
+  }
+  story.batch = null;
+  $('#batchMakeRow').classList.add('hidden');
   story.script = res.script;
   story.scriptFile = res.scriptFile;
   const r = res.report;
@@ -462,3 +513,12 @@ $('#makeTemplates').addEventListener('click', async () => {
     ? 'Done: the folder is open. Dress a set in Blender, then save it into the sets folder (e.g. sets/office.blend).'
     : res.error;
 });
+
+async function queueBatch(mode) {
+  if (!story.batch || !story.batch.length) return;
+  const items = story.batch.map((b) => ({ scriptFile: b.scriptFile, title: b.script.title }));
+  const res = await window.api.story.makeMany(items, mode);
+  if (!res.ok) showErr('#scriptErr', res.error);
+}
+$('#batchMake').addEventListener('click', () => queueBatch(settings.storyQuality || 'final'));
+$('#batchPreview').addEventListener('click', () => queueBatch('preview'));

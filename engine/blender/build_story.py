@@ -332,6 +332,22 @@ def set_interp(kind):
         pass
 
 
+def force_constant(idb, path=None):
+    """Make keys jump instead of blend. (Blender doesn't always honour the 'new keys are constant'
+    preference, e.g. on lights and material sockets, so set each key explicitly.)"""
+    ad = getattr(idb, "animation_data", None)
+    if not ad or not ad.action:
+        return
+    try:
+        fcs = action_fcurves(ad.action)
+    except NameError:
+        return
+    for fc in fcs:
+        if path is None or fc.data_path == path:
+            for kp in fc.keyframe_points:
+                kp.interpolation = "CONSTANT"
+
+
 def key(obj, path, frame, constant=False):
     """Keyframe the current value of obj.<path>; constant=True makes it jump instead of blend."""
     if constant:
@@ -341,6 +357,7 @@ def key(obj, path, frame, constant=False):
     finally:
         if constant:
             set_interp("BEZIER")
+            force_constant(obj, path)
 
 
 # ----------------------------------------------------------------- user assets
@@ -478,7 +495,14 @@ PALETTES = {
     "vault":     dict(floor="#3a3c40", wall="#55595f", trim="#2a2c30", accent="#a08a55"),
     "kitchen":   dict(floor="#c9c2b6", wall="#8fa39a", trim="#4a4a46", accent="#c06a3a"),
     "lineup":    dict(floor="#202124", wall="#3a3d42", trim="#e8e4dc", accent=ACCENT),
+    "hallway":   dict(floor="#4a4038", wall="#9a8e7c", trim="#3a3028", accent="#6b2e2a"),
+    "bedroom":   dict(floor="#5a4636", wall="#7e8a92", trim="#33302c", accent="#5d4a6e"),
+    "hotel":     dict(floor="#463c3a", wall="#a69a86", trim="#2f2a26", accent="#2f4a5a"),
+    "street":    dict(floor="#26272a", wall="#5a3a33", trim="#18181a", accent="#3a4a5a"),
+    "stairwell": dict(floor="#5a5a58", wall="#8a8c86", trim="#3a3a38", accent="#7a6a3a"),
+    "exterior":  dict(floor="#26272a", wall="#4a3a34", trim="#18181a", accent="#8a7a5a"),
 }
+OUTDOOR = ("alley", "street", "exterior")
 LOCATION_TYPES = list(PALETTES)
 
 PLACES = {   # kept near the middle: a vertical frame is narrow
@@ -506,6 +530,9 @@ class Location:
         self.ceiling = False
         self.features = {}   # name -> (local position, size, direction the camera should look from)
         self.door_hinge = None
+        self.weather = "clear"
+        self.window = None
+        self.outside_mat = None
 
     def feature(self, name, pos, size, normal=(0, -1, 0)):
         self.features[name] = (Vector(pos), size, Vector(normal).normalized())
@@ -596,7 +623,10 @@ def build_set(loc):
             text(f"h{i}", h, (-3.5, D - 0.01, 1.5 + i * 0.3), size=0.12, mat=white, parent=r)
         return
 
-    build_room(loc, pal, back=(t != "alley"))
+    if t in ("street", "exterior"):
+        build_room(loc, pal, back=False, left=False, right=False, door=False)
+    else:
+        build_room(loc, pal, back=(t != "alley"))
 
     if t == "apartment":
         mesh("sofa_base", "box", (2.4, 0.9, 0.45), (0, 6.3, 0.225), mat=accent, parent=r, bevel=0.06)
@@ -611,8 +641,6 @@ def build_set(loc):
         mesh("side_table", "box", (0.6, 0.5, 0.7), (-3.1, 6.4, 0.35), mat=wood, parent=r, bevel=0.02)
         mesh("lamp_stem", "cyl", (0.04, 0.04, 0.5), (-3.1, 6.4, 0.95), mat=metal, parent=r)
         mesh("lamp_shade", "cone", (0.45, 0.45, 0.35), (-3.1, 6.4, 1.3), mat=cloth, parent=r)
-        mesh("window", "box", (0.05, 1.6, 1.3), (W / 2 - 0.02, 4.2, 1.7),
-             mat=material("window", "#9fb6cc", 0.2, emission="#9fb6cc", strength=0.6), parent=r)
         mesh("frame_pic", "box", (1.0, 0.04, 0.7), (1.8, D - 0.02, 1.8), mat=dark, parent=r)
         loc.slots.update(table=(0.15, 4.6, 0.45), shelf=(-3.1, 6.3, 0.7), wall=(-1.6, D - 0.03, 1.7))
         loc.chair = (1.6, 4.6, math.radians(90))
@@ -716,13 +744,328 @@ def build_set(loc):
                          wall=(-1.0, D - 0.03, 1.8))
         loc.lamp = (0.5, 4.0, 2.8)
 
+    elif t == "hallway":
+        mesh("runner", "box", (1.4, 6.0, 0.01), (0, 3.6, 0.006), mat=accent, parent=r)
+        ndoor = material(f"{loc.id}_ndoor", "#3a2a20", 0.5)
+        brass = material("brass", "#b08a45", rough=0.3, metal=1.0)
+        for i, x in enumerate((-1.8, 1.8)):
+            mesh(f"door_frame_b{i}", "box", (1.2, 0.08, 2.32), (x, D - 0.03, 1.16), mat=dark, parent=r)
+            mesh(f"door_b{i}", "box", (1.0, 0.1, 2.2), (x, D - 0.06, 1.1), mat=ndoor, parent=r, bevel=0.01)
+            mesh(f"knob_b{i}", "sphere", (0.07, 0.07, 0.07), (x + 0.38, D - 0.13, 1.0), mat=brass, parent=r)
+            text(f"num_b{i}", ("4A", "4B")[i], (x, D - 0.12, 1.75), size=0.14, mat=brass, rot=(math.radians(90), 0, 0), parent=r)
+            mesh(f"sconce{i}", "box", (0.18, 0.08, 0.26), (x + 0.95, D - 0.06, 1.95),
+                 mat=material("sconce", "#ffe2b0", 0.5, emission="#ffe2b0", strength=4.0), parent=r)
+        mesh("doormat", "box", (0.9, 0.55, 0.02), (1.8, D - 0.55, 0.01), mat=material("mat", "#5a4a3a", 0.95), parent=r)
+        mesh("side_table", "box", (0.7, 0.4, 0.8), (3.4, 4.6, 0.4), mat=wood, parent=r, bevel=0.02)
+        mesh("plant_pot", "cyl", (0.3, 0.3, 0.35), (3.4, 4.6, 0.97), mat=material("pot", "#c8b8a0", 0.6), parent=r)
+        mesh("plant", "ico", (0.55, 0.55, 0.7), (3.4, 4.6, 1.45), mat=material("leaves", "#2f5a2f", 0.8), parent=r)
+        loc.slots.update(table=(3.4, 4.45, 0.8), wall=(0.0, D - 0.03, 1.7), floor=(1.8, D - 0.55, 0.02))
+        loc.lamp = (1.8 + 0.95, D - 0.3, 1.95)
+
+    elif t in ("bedroom", "hotel"):
+        sheet = material(f"{loc.id}_sheet", "#e6e1d6", 0.85)
+        mesh("bed_base", "box", (2.0, 2.2, 0.45), (0, 5.7, 0.225), mat=wood, parent=r, bevel=0.03)
+        mesh("mattress", "box", (1.9, 2.1, 0.22), (0, 5.7, 0.56), mat=sheet, parent=r, bevel=0.05)
+        mesh("blanket", "box", (1.95, 1.3, 0.06), (0, 5.25, 0.69), mat=accent, parent=r, bevel=0.03)
+        mesh("headboard", "box", (2.1, 0.12, 1.1), (0, D - 0.1, 0.75), mat=wood, parent=r, bevel=0.02)
+        for x in (-0.5, 0.5):
+            mesh("pillow", "box", (0.7, 0.4, 0.16), (x, 6.45, 0.75), mat=sheet, parent=r, bevel=0.07)
+        for side in (-1, 1):
+            mesh("nightstand", "box", (0.5, 0.45, 0.55), (side * 1.4, 6.4, 0.275), mat=wood, parent=r, bevel=0.02)
+            mesh("bed_lamp", "cone", (0.28, 0.28, 0.25), (side * 1.4, 6.4, 0.85), mat=cloth, parent=r)
+            mesh("bed_lamp_stem", "cyl", (0.03, 0.03, 0.25), (side * 1.4, 6.4, 0.62), mat=metal, parent=r)
+        if t == "bedroom":
+            mesh("wardrobe", "box", (1.2, 0.6, 2.2), (-3.3, 4.2, 1.1), mat=wood, parent=r, bevel=0.02)
+            mesh("rug", "box", (2.6, 1.6, 0.01), (0, 3.6, 0.005), mat=material(f"{loc.id}_rug", "#6b5a6e", 0.95), parent=r)
+            loc.slots.update(table=(1.4, 6.35, 0.56), shelf=(-1.4, 6.35, 0.56), wall=(0, D - 0.03, 2.0))
+        else:
+            mesh("desk", "box", (1.2, 0.55, 0.05), (-3.2, 3.6, 0.76), mat=wood, parent=r)
+            mesh("desk_leg", "box", (1.15, 0.5, 0.74), (-3.2, 3.6, 0.37), mat=dark, parent=r)
+            mesh("rack", "box", (0.9, 0.5, 0.45), (2.9, 3.0, 0.225), mat=metal, parent=r)
+            mesh("suitcase", "box", (0.75, 0.3, 0.5), (2.9, 3.0, 0.7), mat=material("suitcase", "#2a3a4a", 0.4), parent=r, bevel=0.04)
+            mesh("art", "box", (1.0, 0.04, 0.7), (0, D - 0.03, 2.1), mat=material("hotel_art", "#3d5a73", 0.7), parent=r)
+            loc.slots.update(table=(-3.2, 3.6, 0.79), shelf=(1.4, 6.35, 0.56), wall=(0, D - 0.03, 2.1))
+            loc.chair = (-2.5, 3.6, math.radians(90))
+        add_window(loc, (W / 2 - 0.02, 3.4, 1.6), (0, 1.4, 1.3), "right")
+        loc.lamp = (1.4, 6.4, 0.85)
+
+    elif t == "stairwell":
+        steps = material(f"{loc.id}_steps", "#6a6a66", 0.7)
+        for i in range(12):
+            mesh(f"step{i}", "box", (1.6, 0.32, 0.18 * (i + 1)), (2.6, 1.2 + i * 0.32, 0.09 * (i + 1)), mat=steps, parent=r)
+        mesh("landing", "box", (1.6, 2.0, 2.16), (2.6, 6.0, 1.08), mat=steps, parent=r)
+        rail = material("rail", "#2a2a2a", 0.4, 0.8)
+        mesh("rail", "box", (0.05, 4.0, 0.05), (1.75, 3.0, 2.1), rot=(math.atan2(2.16, 3.84), 0, 0), mat=rail, parent=r)
+        for i in range(0, 12, 2):
+            mesh(f"post{i}", "cyl", (0.04, 0.04, 0.95), (1.75, 1.2 + i * 0.32, 0.18 * (i + 1) + 0.47), mat=rail, parent=r)
+        mesh("wall_light", "box", (0.4, 0.06, 0.2), (0, D - 0.05, 2.5),
+             mat=material("wall_light_m", "#fff0d0", 0.5, emission="#fff0d0", strength=5.0), parent=r)
+        mesh("fire_door", "box", (1.0, 0.08, 2.1), (-1.5, D - 0.05, 1.05), mat=material("fire_door", "#7a2a22", 0.5), parent=r)
+        loc.slots.update(table=(2.6, 5.4, 2.17), floor=(0.0, 3.0, 0.0), wall=(-1.5, D - 0.1, 1.6))
+        loc.lamp = (0, D - 0.3, 2.5)
+
+    elif t in ("street", "exterior"):
+        brick = loc.surface("wall", "#4a3a34", 0.9)
+        floors = 4 if t == "exterior" else 2
+        mesh("facade", "box", (16, 0.4, floors * 3.2), (0, D + 1.2, floors * 1.6), mat=brick, parent=r)
+        mesh("sidewalk", "box", (16, 2.4, 0.15), (0, D - 0.2, 0.075), mat=material("sidewalk", "#5a5a58", 0.8), parent=r)
+        rnd = random.Random(loc.id)
+        lit = material("window_lit", "#ffcf8a", 0.4, emission="#ffcf8a", strength=3.5)
+        darkw = material("window_dark", "#0d1420", 0.1)
+        for fl in range(floors):
+            for i in range(-3, 4):
+                if fl == 0 and i == 0:
+                    continue
+                mesh("win", "box", (1.0, 0.1, 1.3), (i * 2.1, D + 0.98, 1.7 + fl * 3.2),
+                     mat=lit if rnd.random() < 0.45 else darkw, parent=r)
+        mesh("entrance", "box", (1.4, 0.15, 2.4), (0, D + 0.95, 1.35), mat=material("entrance", "#2a1e18", 0.5), parent=r)
+        mesh("entrance_light", "sphere", (0.2, 0.2, 0.2), (0, D + 0.7, 2.85), mat=lit, parent=r)
+        for x in (-4.2, 4.2):
+            mesh("lamp_post", "cyl", (0.1, 0.1, 4.2), (x, D - 1.0, 2.1), mat=dark, parent=r)
+            mesh("lamp_head", "sphere", (0.35, 0.35, 0.22), (x, D - 1.0, 4.2),
+                 mat=material("bulb", "#ffd9a0", 0.3, emission="#ffd9a0", strength=8.0), parent=r)
+        if t == "street":
+            body = material("car_paint", "#5a1a1a", 0.25, 0.6)
+            mesh("car_body", "box", (4.2, 1.8, 0.7), (-1.0, 3.6, 0.6), mat=body, parent=r, bevel=0.15)
+            mesh("car_cabin", "box", (2.3, 1.6, 0.6), (-1.3, 3.6, 1.2), mat=material("car_glass", "#10161e", 0.05), parent=r, bevel=0.12)
+            for x in (-2.4, 0.4):
+                for y in (2.75, 4.45):
+                    mesh("wheel", "cyl", (0.68, 0.68, 0.3), (x, y, 0.34), rot=(math.radians(90), 0, 0), mat=dark, parent=r)
+            mesh("bin", "cyl", (0.6, 0.6, 1.0), (3.2, D - 0.8, 0.65), mat=material("bin", "#2f4a35", 0.6), parent=r)
+            loc.slots.update(table=(-0.2, 3.6, 0.96), floor=(1.5, 2.6, 0.0), wall=(2.0, D + 0.95, 1.6))
+        else:
+            loc.slots.update(table=(0.0, D - 0.6, 0.16), floor=(1.5, 3.0, 0.0), wall=(2.1, D + 0.95, 1.6))
+        loc.places.update(door=(0.0, D - 0.6))
+        loc.lamp = (4.2, D - 1.0, 4.0)
+
+    if t in ("apartment", "study", "kitchen"):
+        spots = {"apartment": ((W / 2 - 0.02, 4.2, 1.7), (0, 1.6, 1.3), "right"),
+                 "study": ((W / 2 - 0.02, 3.0, 1.7), (0, 1.3, 1.2), "right"),
+                 "kitchen": ((W / 2 - 0.02, 3.6, 1.7), (0, 1.4, 1.1), "right")}
+        add_window(loc, *spots[t])
+
     if not hasattr(loc, "lamp"):
         loc.lamp = (0, 4, 2.8)
     add_features(loc)
 
 
+# ----------------------------------------------------------------- the world outside
+
+_CITY_IMG = {}
+
+
+def city_image():
+    """A night skyline with lit windows, drawn once with numpy."""
+    if "img" in _CITY_IMG:
+        return _CITY_IMG["img"]
+    import numpy as np
+    w, h = 512, 384
+    px = np.zeros((h, w, 4), dtype=np.float32)
+    yy = np.linspace(0, 1, h)[:, None]
+    px[..., 0] = 0.015 + 0.05 * yy
+    px[..., 1] = 0.02 + 0.06 * yy
+    px[..., 2] = 0.05 + 0.12 * yy
+    px[..., 3] = 1
+    rng = np.random.default_rng(3)
+    x = 0
+    while x < w:
+        bw = int(rng.integers(30, 80))
+        bh = int(rng.integers(90, 300))
+        shade = rng.uniform(0.02, 0.05)
+        px[:bh, x:x + bw, :3] = shade
+        for wy in range(8, bh - 10, 16):
+            for wx in range(x + 5, x + bw - 8, 12):
+                if rng.random() < 0.35:
+                    c = (1.0, 0.75, 0.4) if rng.random() < 0.8 else (0.6, 0.8, 1.0)
+                    px[wy:wy + 7, wx:wx + 5, :3] = c
+        x += bw + int(rng.integers(0, 12))
+    img = bpy.data.images.new("city_night", w, h, float_buffer=False)
+    img.pixels = px.ravel()
+    img.pack()
+    _CITY_IMG["img"] = img
+    return img
+
+
+def add_window(loc, pos, size, wall):
+    """A window with the night city outside it (and room for rain and police lights)."""
+    r = loc.root
+    frame = material("window_frame", "#e8e4dc", 0.5)
+    px, py, pz = pos
+    sw, sd, sh = (0.06, size[1], size[2]) if wall == "right" else (size[0], 0.06, size[2])
+    mesh("window_frame", "box", (0.05, sd + 0.12, sh + 0.12) if wall == "right" else (sw + 0.12, 0.05, sh + 0.12),
+         (px + 0.02, py, pz) if wall == "right" else (px, py + 0.02, pz), mat=frame, parent=r)
+    m = bpy.data.materials.new(f"{loc.id}_outside")
+    try:
+        m.use_nodes = True
+    except Exception:
+        pass
+    nt = m.node_tree
+    bsdf = nt.nodes.get("Principled BSDF")
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = city_image()
+    gen = nt.nodes.new("ShaderNodeTexCoord")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    comb = nt.nodes.new("ShaderNodeCombineXYZ")
+    nt.links.new(gen.outputs["Generated"], sep.inputs[0])
+    nt.links.new(sep.outputs["Y" if wall == "right" else "X"], comb.inputs["X"])
+    nt.links.new(sep.outputs["Z"], comb.inputs["Y"])
+    nt.links.new(comb.outputs[0], tex.inputs["Vector"])
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    em = _input(bsdf, "Emission Color", "Emission")
+    if em:
+        nt.links.new(tex.outputs["Color"], em)
+    es = _input(bsdf, "Emission Strength")
+    if es:
+        es.default_value = 1.6
+    loc.outside_mat = m
+    mesh("window_view", "box", (0.07, sd, sh) if wall == "right" else (sw, 0.07, sh),
+         (px - 0.005 if wall == "right" else px, py if wall == "right" else py - 0.005, pz), mat=m, parent=r)
+    loc.window = (Vector(pos), wall)
+    # cross bars of the frame
+    if wall == "right":
+        mesh("window_bar_v", "box", (0.09, 0.04, sh), (px - 0.01, py, pz), mat=frame, parent=r)
+        mesh("window_bar_h", "box", (0.09, sd, 0.04), (px - 0.01, py, pz), mat=frame, parent=r)
+    else:
+        mesh("window_bar_v", "box", (0.04, 0.09, sh), (px, py - 0.01, pz), mat=frame, parent=r)
+        mesh("window_bar_h", "box", (sw, 0.09, 0.04), (px, py - 0.01, pz), mat=frame, parent=r)
+    loc.feature("window", (px - 0.05 if wall == "right" else px, py if wall == "right" else py - 0.05, pz), 0.8,
+                (-1, 0, 0) if wall == "right" else (0, -1, 0))
+
+
+def add_weather(loc, total):
+    """Rain streaks (outdoors across the set, indoors on the window) that fall all video long."""
+    if loc.weather not in ("rain", "storm"):
+        return
+    m = bpy.data.materials.new(f"rain_{loc.id}")
+    try:
+        m.use_nodes = True
+    except Exception:
+        pass
+    nt = m.node_tree
+    for n in list(nt.nodes):
+        if n.type != "OUTPUT_MATERIAL":
+            nt.nodes.remove(n)
+    out = next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None) or nt.nodes.new("ShaderNodeOutputMaterial")
+    coord = nt.nodes.new("ShaderNodeTexCoord")
+    mp = nt.nodes.new("ShaderNodeMapping")
+    mp.inputs["Scale"].default_value = (90, 90, 1.6)     # thin in x/y, long in z: falling streaks
+    noise = nt.nodes.new("ShaderNodeTexNoise")
+    noise.inputs["Scale"].default_value = 4.0
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].position = 0.74
+    ramp.color_ramp.elements[1].position = 0.8
+    tr = nt.nodes.new("ShaderNodeBsdfTransparent")
+    emi = nt.nodes.new("ShaderNodeEmission")
+    emi.inputs["Color"].default_value = (0.75, 0.82, 0.95, 1)
+    emi.inputs["Strength"].default_value = 0.45
+    mix = nt.nodes.new("ShaderNodeMixShader")
+    nt.links.new(coord.outputs["Object"], mp.inputs["Vector"])
+    nt.links.new(mp.outputs["Vector"], noise.inputs["Vector"])
+    nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
+    nt.links.new(ramp.outputs["Color"], mix.inputs[0])
+    nt.links.new(tr.outputs[0], mix.inputs[1])
+    nt.links.new(emi.outputs[0], mix.inputs[2])
+    nt.links.new(mix.outputs[0], out.inputs[0])
+    try:
+        m.surface_render_method = "BLENDED"
+    except Exception:
+        try:
+            m.blend_method = "BLEND"
+        except Exception:
+            pass
+    # streaks fall: scroll the texture downward over the whole video
+    set_interp("LINEAR")
+    mp.inputs["Location"].default_value = (0, 0, 0)
+    mp.inputs["Location"].keyframe_insert("default_value", index=2, frame=1)
+    mp.inputs["Location"].default_value = (0, 0, total / FPS * 9.0)
+    mp.inputs["Location"].keyframe_insert("default_value", index=2, frame=total)
+    set_interp("BEZIER")
+    if loc.type in OUTDOOR:
+        for i, y in enumerate((2.0, 5.0)):
+            o = mesh(f"rain_sheet{i}", "box", (W + 6, 0.01, 6), (0, y, 3), mat=m, parent=loc.root)
+            o.visible_shadow = False
+    elif getattr(loc, "window", None):
+        p, wall = loc.window
+        o = mesh("rain_window", "box", (0.01, 1.7, 1.4) if wall == "right" else (1.9, 0.01, 1.4),
+                 (p.x - 0.04, p.y, p.z) if wall == "right" else (p.x, p.y - 0.04, p.z), mat=m, parent=loc.root)
+        o.visible_shadow = False
+
+
+def outside_light(loc, name, color):
+    """A light just outside the window (or over the street) for police lights and lightning."""
+    if loc.type in OUTDOOR:
+        pos = (0, 0.5, 3.5)
+    elif getattr(loc, "window", None):
+        p, wall = loc.window
+        pos = (p.x + 0.8, p.y, p.z + 0.3) if wall == "right" else (p.x, p.y + 0.8, p.z + 0.3)
+    else:
+        pos = (-W / 2 + 0.6, 2.4, 2.4)   # through the door
+    o = light(name, "POINT", pos, 0, color, 0.3, parent=None)
+    o.parent = loc.root
+    return o
+
+
+GLOW_FIXTURES = ("ceiling_light", "sconce", "wall_light_m", "bulb")
+
+
+def shot_lights(loc, mode, f0, f1, rng):
+    """Flicker: the set's lights stutter. Blackout: the power dies a third of the way in."""
+    lights = _LIGHTS_BY_ROOT.get(loc.root.name, [])
+    if mode not in ("flicker", "blackout") or not lights:
+        return
+    # glowing fixtures (ceiling panel, sconces) follow the lights
+    cut = f0 + int((f1 - f0) * 0.33)
+    for mname in GLOW_FIXTURES:
+        for m in [m for m in bpy.data.materials if m.name.split(".")[0] == mname]:
+            es = _input(m.node_tree.nodes.get("Principled BSDF"), "Emission Strength") if m.node_tree else None
+            if not es:
+                continue
+            base = es.default_value
+            seq = [(max(1, f0 - 1), base)]
+            if mode == "flicker":
+                fr = f0
+                r2 = random.Random(f"{mname}-{f0}")
+                while fr < f1:
+                    seq.append((fr, base * r2.choice((1.0, 1.0, 0.1, 0.5, 0.0))))
+                    fr += r2.randint(2, 5)
+            else:
+                seq += [(cut - 3, base), (cut - 2, base * 0.1), (cut - 1, base), (cut, 0.0)]
+            seq.append((f1 + 1, base))
+            set_interp("CONSTANT")
+            for fr, v in seq:
+                es.default_value = v
+                es.keyframe_insert("default_value", frame=fr)
+            set_interp("BEZIER")
+            force_constant(m.node_tree)
+            es.default_value = base
+    for o, base in lights:
+        if o.name.startswith(("police", "lightning", "alarm")):
+            continue
+        d = o.data
+        d.energy = base
+        key(d, "energy", max(1, f0 - 1), constant=True)
+        if mode == "flicker":
+            fr = f0
+            while fr < f1:
+                d.energy = base * rng.choice((1.0, 1.0, 0.15, 0.6, 0.05, 1.0))
+                key(d, "energy", fr, constant=True)
+                fr += rng.randint(2, 5)
+        else:
+            cut = f0 + int((f1 - f0) * 0.33)
+            d.energy = base
+            key(d, "energy", cut - 3, constant=True)
+            d.energy = base * 0.1
+            key(d, "energy", cut - 2, constant=True)
+            d.energy = base
+            key(d, "energy", cut - 1, constant=True)
+            d.energy = base * 0.02
+            key(d, "energy", cut, constant=True)
+        d.energy = base
+        key(d, "energy", f1 + 1, constant=True)
+
+
 FEATURE_SPOTS = {
-    "apartment": {"window": ((W / 2 - 0.05, 4.2, 1.7), 0.9, (-1, 0, 0)), "sofa": ((0, 6.3, 0.6), 1.3, (0, -1, 0)),
+    "apartment": {"sofa": ((0, 6.3, 0.6), 1.3, (0, -1, 0)),
                   "table": ((0, 4.6, 0.45), 0.6, (0, -1, 0))},
     "office": {"desk": ((0, 5.3, 0.8), 0.9, (0, -1, 0)), "window": ((-1.8, D - 0.05, 1.8), 0.9, (0, -1, 0)),
                "cabinet": ((3.2, 6.3, 0.9), 0.7, (0, -1, 0))},
@@ -735,14 +1078,29 @@ FEATURE_SPOTS = {
     "vault": {"vault_door": ((0, D - 0.3, 1.5), 1.3, (0, -1, 0)), "table": ((0, 4.2, 0.95), 0.7, (0, -1, 0))},
     "kitchen": {"fridge": ((-3.3, D - 0.8, 1.1), 1.0, (0, -1, 0)), "counter": ((1.0, D - 0.4, 0.95), 0.8, (0, -1, 0)),
                 "table": ((0.5, 4.0, 0.92), 0.8, (0, -1, 0))},
+    "hallway": {"neighbor_door": ((1.8, D - 0.1, 1.1), 0.9, (0, -1, 0)), "doormat": ((1.8, D - 0.55, 0.03), 0.5, (0, -1, 0)),
+                "wall_light": ((2.75, D - 0.1, 1.95), 0.4, (0, -1, 0))},
+    "bedroom": {"bed": ((0, 5.6, 0.7), 1.3, (0, -1, 0)), "nightstand": ((1.4, 6.4, 0.6), 0.5, (0, -1, 0)),
+                "wardrobe": ((-3.3, 4.2, 1.2), 1.0, (1, 0, 0))},
+    "hotel": {"bed": ((0, 5.6, 0.7), 1.3, (0, -1, 0)), "desk": ((-3.2, 3.6, 0.8), 0.7, (1, 0, 0)),
+              "luggage": ((2.9, 3.0, 0.7), 0.6, (0, -1, 0))},
+    "street": {"streetlamp": ((4.2, D - 1.0, 4.0), 0.6, (0, -1, 0)), "car": ((-1.0, 3.6, 0.9), 1.6, (0, -1, 0)),
+               "building_door": ((0, D + 0.9, 1.3), 1.0, (0, -1, 0)), "window": ((2.1, D + 0.9, 1.7), 0.8, (0, -1, 0))},
+    "stairwell": {"stairs": ((2.6, 3.0, 1.0), 1.4, (-1, -0.4, 0)), "railing": ((1.75, 3.0, 1.6), 0.8, (-1, 0, 0)),
+                  "wall_light": ((0, D - 0.1, 2.5), 0.4, (0, -1, 0))},
+    "exterior": {"building": ((0, D + 1.0, 4.5), 4.0, (0, -1, 0)), "building_door": ((0, D + 0.9, 1.3), 1.0, (0, -1, 0)),
+                 "window": ((2.1, D + 0.9, 4.9), 0.8, (0, -1, 0)), "streetlamp": ((4.2, D - 1.0, 4.0), 0.6, (0, -1, 0))},
 }
 
 
 def add_features(loc):
     for name, (pos, size, normal) in FEATURE_SPOTS.get(loc.type, {}).items():
         loc.feature(name, pos, size, normal)
-    if hasattr(loc, "lamp") and loc.type not in ("alley", "lineup"):
+    if hasattr(loc, "lamp") and loc.type not in ("alley", "lineup", "street", "exterior"):
         loc.feature("lamp", loc.lamp, 0.5, (0, -1, 0))
+
+
+_LIGHTS_BY_ROOT = {}
 
 
 def light(name, kind, loc, energy, color=(1, 1, 1), size=1.0, rot=(0, 0, 0), parent=None):
@@ -759,6 +1117,7 @@ def light(name, kind, loc, energy, color=(1, 1, 1), size=1.0, rot=(0, 0, 0), par
     o.rotation_euler = rot
     if parent:
         o.parent = parent
+        _LIGHTS_BY_ROOT.setdefault(parent.name, []).append((o, energy))
     return o
 
 
@@ -828,10 +1187,10 @@ def setup_world(scene, plan, mood):
     except Exception:
         pass
     nt = world.node_tree
-    out = next(n for n in nt.nodes if n.type == "OUTPUT_WORLD")
     for n in list(nt.nodes):
-        if n is not out:
+        if n.type != "OUTPUT_WORLD":
             nt.nodes.remove(n)
+    out = next((n for n in nt.nodes if n.type == "OUTPUT_WORLD"), None) or nt.nodes.new("ShaderNodeOutputWorld")
     dark = nt.nodes.new("ShaderNodeBackground")
     dark.inputs["Color"].default_value = (0.008, 0.009, 0.012, 1)
     dark.inputs["Strength"].default_value = 1.0
@@ -1873,6 +2232,7 @@ def build(plan, assets_dir):
     alarm_lights = []
     for i, (lid, spec) in enumerate(loc_specs.items()):
         L = Location(lid, spec.get("type", "apartment"), spec.get("mood", "night"), (i * SPACING, 0, 0))
+        L.weather = spec.get("weather", "clear")
         L.textures = (plan.get("surfaces") or {}).get(lid, {})
         set_file = find_asset(assets_dir, "sets", lid, spec.get("type")) if spec.get("type") != "lineup" else None
         own_lights = load_user_set(L, set_file) if set_file else None
@@ -1887,7 +2247,8 @@ def build(plan, assets_dir):
         if al:
             alarm_lights.append(al)
         if fx.get("fog", True):
-            add_fog(L, float(fx.get("fog_strength", 1.0)))
+            add_fog(L, float(fx.get("fog_strength", 1.0)) * (1.6 if L.weather != "clear" else 1.0))
+        add_weather(L, plan["total_frames"])
         locs[lid] = L
     progress("blender", 15, "Sets built")
 
@@ -1924,6 +2285,7 @@ def build(plan, assets_dir):
     labelled = set()
     last_move = None
     follow_targets = []
+    shot_focus = []
     # -- rigged characters (Mixamo) when the user supplied characters + animations
     char_specs = {c["id"]: c for c in plan.get("characters", [])}
     actors = {}
@@ -2147,6 +2509,36 @@ def build(plan, assets_dir):
                 text(f"label_{cid}_{si}", lineup_label(spec.get("name", cid)), place + Vector((0, 0.65, 2.3)),
                      size=0.16, mat=white)
 
+        # police lights, lightning, flickering / failing lights
+        rng_l = random.Random(f"lights-{si}")
+        shot_lights(L, shot.get("lights", "normal"), f0, f1, rng_l)
+        if shot.get("police"):
+            for nm, col, phase in (("police_red", (1, 0.05, 0.05), 0), ("police_blue", (0.1, 0.25, 1), 1)):
+                pl = outside_light(L, f"{nm}_{si}", col)
+                fr, on = f0, phase
+                while fr <= f1:
+                    pl.data.energy = 3500 if on % 2 == 0 else 0
+                    key(pl.data, "energy", fr, constant=True)
+                    fr += 7
+                    on += 1
+                pl.data.energy = 0
+                key(pl.data, "energy", f1 + 1, constant=True)
+        if L.weather == "storm":
+            for tsec in plan.get("thunder", []):
+                tf = int(tsec * FPS) + 1
+                if f0 <= tf <= f1:
+                    lt = outside_light(L, f"lightning_{si}_{tf}", (0.8, 0.85, 1.0))
+                    for df, en in ((-1, 0), (0, 9000), (2, 500), (4, 7000), (8, 0)):
+                        lt.data.energy = en
+                        key(lt.data, "energy", tf + df, constant=True)
+                    if L.outside_mat:
+                        es = _input(L.outside_mat.node_tree.nodes.get("Principled BSDF"), "Emission Strength")
+                        if es:
+                            for df, en in ((-1, 1.6), (0, 12), (3, 2), (4, 9), (9, 1.6)):
+                                es.default_value = en
+                                es.keyframe_insert("default_value", frame=tf + df)
+                            force_constant(L.outside_mat.node_tree)
+
         # the door opens or shuts when someone opens / locks it in this shot
         door_act = next((x["action"] for x in appearances if x.get("action") in ("open_door", "lock_door")), None)
         if door_act and L.door_hinge:
@@ -2171,12 +2563,17 @@ def build(plan, assets_dir):
                                text=props[focus_id].get("label") or focus_id.replace("_", " "))
             elif normal is not None and focus_id not in labelled and not door_people:
                 lab = dict(obj=None, point=focus, offset=Vector(), text=focus_id.replace("_", " "))
-        elif stype in ("character", "medium", "portrait", "low") and focus_id in positions and focus_id not in labelled:
+        elif stype in ("character", "medium", "portrait", "low") and focus_id in positions and focus_id not in labelled \
+                and (shot.get("tag") or fx.get("name_tags", False)):
+            # people get a name tag only when the script asks for one (or the setting is on)
             spec = char_specs.get(focus_id, {})
             obj = actors[focus_id].root if focus_id in actors else bpy.data.objects.get(f"CHR_{focus_id}_{si}")
             if obj is not None:
                 lab = dict(obj=obj, offset=Vector((0, 0, float(spec.get("height", 1.75)) * 0.55)),
                            text=re.sub(r"^(the)\s+", "", spec.get("name", focus_id), flags=re.I))
+        shot_focus.append(dict(shot=si, cam=cam, f=(f0 + f1) // 2,
+                               obj=(actors[focus_id].root if focus_id in actors else None),
+                               point=focus + Vector((0, 0, 1.4 if focus_id in positions else 0))))
         if lab:
             labelled.add(focus_id)
             lab.update(shot=si, cam=cam, f0=f0, f1=f1)
@@ -2204,6 +2601,7 @@ def build(plan, assets_dir):
             cam.data.dof.focus_object = target
     scene["_labels"] = 0
     build.labels = labels
+    build.shot_focus = shot_focus
     # Real characters get no outline (it traces eyes and nose on a real face); the reveal's red rim
     # light and red tint mark the culprit instead.
 
@@ -2288,8 +2686,14 @@ def export_labels(scene, labels, path):
             pts.append([round(v.x, 4), round(v.y, 4)])
         if v.z > 0:
             out.append({"shot": lb["shot"], "text": lb["text"], "p0": pts[0], "p1": pts[-1], "pts": pts})
+    focus = {}
+    for sf in getattr(build, "shot_focus", []):
+        scene.frame_set(sf["f"])
+        p = sf["obj"].matrix_world.translation + Vector((0, 0, 1.4)) if sf.get("obj") is not None else sf["point"]
+        v = world_to_camera_view(scene, sf["cam"], p)
+        focus[str(sf["shot"])] = [round(v.x, 3), round(v.y, 3)]
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(out, f, indent=1)
+        json.dump({"labels": out, "focus": focus}, f, indent=1)
     scene.frame_set(1)
 
 
