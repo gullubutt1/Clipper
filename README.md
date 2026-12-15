@@ -94,6 +94,24 @@ Only use models and music you're allowed to use, for example CC0 assets from Pol
 
 **Keep it original.** YouTube doesn't monetise mass-produced, template-looking videos. Reject weak ideas, vary sets and characters, and don't post too many a day.
 
+## Satisfying physics (new in v0.9)
+
+Original "oddly satisfying" Shorts with no characters and no writing: Blender simulates real physics, and the sound is made from the simulation itself.
+
+- **Five kinds**, each with variations:
+  - **Domino runs** in a spiral, snake, heart or wave. The camera follows the falling front, then rises to show the whole pattern from above.
+  - **Plinko board:** balls drop through rows of pegs and stack into a bell curve.
+  - **Marble pour:** hundreds of marbles stream into a bowl or a glass.
+  - **Wrecking ball** vs a block tower, a brick wall or a pyramid, with slow motion at the impact.
+  - **Down the stairs:** balls or toys bounce down a staircase.
+- **Colour themes:** pastel, rainbow, ocean, sunset, mint, black and white, gold and neon, on a clean studio backdrop.
+- **Sound from the physics:** every collision is found in the simulation and becomes a click, clack or clink at that exact moment. Its loudness comes from how hard it hit, and its stereo side from where it is on screen. Dominoes clack like wood, marbles clink like glass and bricks thud.
+- **Music:** calm music from your assets' `music/` folder (tracks with calm, chill, lofi, relax, ambient or piano in the name), otherwise calm music made by the app, kept under the collision sounds.
+- **On screen:** a short hook ("WAIT FOR THE END", "312 DOMINOES") and a live counter of dominoes fallen or balls in. Optional seamless loop ending and progress bar.
+- **Ideas:** press **New ideas** for 6 ideas. **Preview** renders 4 stills in a minute or two. **Make video**, or pick several and **Make all picked**. Rejecting an idea means fewer like it; accepting means more.
+
+Videos go to `Satisfying Physics/` in your reels folder, each with an `_upload_info.txt` (title, description, hashtags). Simulating takes from a few seconds to about a minute, then EEVEE renders the frames on your graphics card.
+
 ## First launch
 
 The app installs its own engine the first time it opens (Python, the downloader, speech recognition, FFmpeg and the caption model). It takes a few minutes and needs about 2 GB of disk space (including the 3D Stories narrator voice). Nothing else needs installing, and you never open a terminal.

@@ -28,6 +28,11 @@ contextBridge.exposeInMainWorld('api', {
     chooseProject: () => ipcRenderer.invoke('story:chooseProject'),
     openBlender: (file) => ipcRenderer.invoke('blender:open', file),
   },
+  physics: {
+    ideas: (only) => ipcRenderer.invoke('physics:ideas', only),
+    record: (idea, decision) => ipcRenderer.invoke('physics:record', idea, decision),
+    make: (ideas, mode) => ipcRenderer.invoke('physics:make', ideas, mode),
+  },
   detectBlender: () => ipcRenderer.invoke('blender:detect'),
   chooseBlender: () => ipcRenderer.invoke('blender:choose'),
   openAssets: () => ipcRenderer.invoke('assets:open'),

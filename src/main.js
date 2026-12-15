@@ -36,6 +36,8 @@ const P = {
       ? path.join(process.resourcesPath, 'engine', 'engine.py')
       : path.join(__dirname, '..', 'engine', 'engine.py'),
   storyScript: () => path.join(path.dirname(P.engineScript()), 'story.py'),
+  physicsScript: () => path.join(path.dirname(P.engineScript()), 'physics.py'),
+  physicsHistory: () => path.join(app.getPath('userData'), 'physics', 'history.json'),
   stories: () => path.join(app.getPath('userData'), 'stories'),
   history: () => path.join(app.getPath('userData'), 'stories', 'history.json'),
 };
@@ -82,6 +84,14 @@ function defaultSettings() {
     storyLoop: true,
     storyGenMusic: 'auto',
     storyNameTags: false,
+    physicsQuality: 'final',
+    physicsText: 'start',
+    physicsCounter: true,
+    physicsMusic: 'auto',
+    physicsMusicVolume: 0.28,
+    physicsLoop: true,
+    physicsProgress: false,
+    physicsMaxSeconds: 55,
   };
 }
 
@@ -354,6 +364,10 @@ async function runQueue() {
         await runStoryJob(job, settings);
         continue;
       }
+      if (job.kind === 'physics') {
+        await runPhysicsJob(job, settings);
+        continue;
+      }
       const rendering = job.phase === 'render';
       if (!job.workDir) job.workDir = path.join(P.work(), `job-${job.id}-${Date.now()}`);
       updateJob(job, {
@@ -588,6 +602,70 @@ async function runStoryJob(job, settings) {
     updateJob(job, { status: job.status === 'stopped' ? 'stopped' : 'error', message: err.message });
   }
 }
+
+// ------------------------------------------------------------------ satisfying physics
+
+async function physicsCall(args) {
+  try {
+    return { ok: true, ...(await runEngine(args, { script: P.physicsScript(), track: false })) };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+async function runPhysicsJob(job, settings) {
+  const blender = detectBlender();
+  job.workDir = path.join(P.work(), `physics-${job.id}-${Date.now()}`);
+  updateJob(job, { status: 'working', step: 'blender', pct: null, message: 'Starting', error: null });
+  const args = [
+    'make', '--idea-file', job.ideaFile, '--work-dir', job.workDir, '--out-dir', settings.outDir,
+    '--assets-dir', settings.assetsDir || '', '--blender', blender, '--settings', JSON.stringify(settings),
+    '--mode', job.mode,
+  ];
+  try {
+    const res = await runEngine(args, {
+      script: P.physicsScript(),
+      onProgress: (m) => updateJob(job, { step: m.step === 'finish' ? 'finish' : 'blender', pct: m.pct, message: m.message }),
+    });
+    if (res.preview) {
+      updateJob(job, {
+        status: 'done', message: `Preview ready: about ${res.seconds} s long`,
+        stills: res.stills.map(imageData).filter(Boolean), title: `${res.title} (preview)`,
+      });
+    } else {
+      updateJob(job, { status: 'done', file: res.file, folder: res.folder, count: 1, title: res.title, message: `Saved (${res.seconds} s)` });
+    }
+  } catch (err) {
+    updateJob(job, { status: job.status === 'stopped' ? 'stopped' : 'error', message: err.message });
+  }
+}
+
+function queuePhysics(idea, mode) {
+  const dir = path.join(app.getPath('userData'), 'physics');
+  fs.mkdirSync(dir, { recursive: true });
+  const ideaFile = path.join(dir, `idea-${Date.now()}-${nextId}.json`);
+  fs.writeFileSync(ideaFile, JSON.stringify(idea, null, 1), 'utf8');
+  const job = {
+    id: nextId++, kind: 'physics', mode, ideaFile, idea,
+    url: mode === 'preview' ? 'Preview: 4 stills from the simulation' : `Satisfying physics · ${idea.label || ''}`,
+    title: idea.title || 'Satisfying video', status: 'queued', message: 'Waiting',
+  };
+  jobs.push(job);
+  send('job:update', { ...job });
+  return job;
+}
+
+ipcMain.handle('physics:ideas', (_e, only) =>
+  physicsCall(['ideas', '--history', P.physicsHistory(), '--count', '6', '--only', only || '']));
+ipcMain.handle('physics:record', (_e, idea, decision) =>
+  physicsCall(['record', '--history', P.physicsHistory(), '--idea', JSON.stringify(idea), '--decision', decision]));
+ipcMain.handle('physics:make', (_e, ideas, mode) => {
+  if (!detectBlender()) return { ok: false, error: "Blender wasn't found. Set it in 3D Stories settings (Find or Choose…)." };
+  const m = mode || loadSettings().physicsQuality || 'final';
+  for (const idea of ideas || []) queuePhysics(idea, m);
+  runQueue();
+  return { ok: true };
+});
 
 ipcMain.handle('story:ideasPrompt', () =>
   storyCall(['ideas-prompt', '--history', P.history(), '--niche', loadSettings().storyNiche || ''])
