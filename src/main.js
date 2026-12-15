@@ -2,10 +2,11 @@
 // On first launch it installs its own Python engine (uv -> Python 3.11 -> packages
 // -> FFmpeg -> speech model), so users never open a terminal.
 
-const { app, BrowserWindow, ipcMain, dialog, shell, net, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, net, clipboard, powerSaveBlocker } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
+const mixamo = require('./mixamo');
 
 const ENGINE_VERSION = 3; // bump when the package list changes, to re-run setup
 const PYTHON_VERSION = '3.11';
@@ -74,6 +75,13 @@ function defaultSettings() {
     storyReveal: true,
     storyLabels: true,
     storyCameraMotion: 'normal',
+    storyCharVoices: true,
+    storySmartCaptions: true,
+    storyTransitions: true,
+    storyProgress: true,
+    storyLoop: true,
+    storyGenMusic: 'auto',
+    storyNameTags: false,
   };
 }
 
@@ -328,9 +336,14 @@ function updateJob(job, patch) {
   send('job:update', { ...job });
 }
 
+let awakeId = null;   // keeps the computer from sleeping while videos render (overnight batches)
+
 async function runQueue() {
   if (queueRunning) return;
   queueRunning = true;
+  try {
+    if (awakeId === null) awakeId = powerSaveBlocker.start('prevent-app-suspension');
+  } catch {}
   try {
     for (;;) {
       const job = jobs.find((j) => j.status === 'queued');
@@ -381,6 +394,10 @@ async function runQueue() {
     }
   } finally {
     queueRunning = false;
+    try {
+      if (awakeId !== null) powerSaveBlocker.stop(awakeId);
+    } catch {}
+    awakeId = null;
   }
 }
 
@@ -586,7 +603,25 @@ ipcMain.handle('story:record', (_e, idea, decision) =>
 ipcMain.handle('story:scriptPrompt', (_e, idea) => {
   const f = storyFile('idea.json');
   fs.writeFileSync(f, JSON.stringify(idea, null, 1), 'utf8');
-  return storyCall(['script-prompt', '--idea-file', f, '--assets-dir', loadSettings().assetsDir || '']);
+  const args = ['script-prompt', '--idea-file', f, '--assets-dir', loadSettings().assetsDir || ''];
+  if (loadSettings().storyLoop === false) args.push('--no-loop');
+  return storyCall(args);
+});
+ipcMain.handle('story:makeMany', (_e, items, mode) => {
+  if (!detectBlender()) return { ok: false, error: "Blender wasn't found. Press 'Find' next to Blender in 3D Stories settings." };
+  const m = mode || loadSettings().storyQuality || 'final';
+  for (const it of items || []) {
+    if (!it.scriptFile || !fs.existsSync(it.scriptFile)) continue;
+    const job = {
+      id: nextId++, kind: 'story', mode: m, scriptFile: it.scriptFile,
+      url: m === 'preview' ? 'Preview: one still per shot' : '3D story (batch)',
+      title: it.title || '3D story', status: 'queued', message: 'Waiting',
+    };
+    jobs.push(job);
+    send('job:update', { ...job });
+  }
+  runQueue();
+  return { ok: true };
 });
 ipcMain.handle('story:parseScript', (_e, reply) => {
   const f = storyFile('script-reply.txt');
@@ -664,6 +699,31 @@ ipcMain.handle('assets:open', () => {
   for (const sub of ['characters', 'animations', 'props', 'music', 'sets']) fs.mkdirSync(path.join(dir, sub), { recursive: true });
   return shell.openPath(dir);
 });
+// ------------------------------------------------------------------ Mixamo
+
+const animDir = () => {
+  const dir = path.join(loadSettings().assetsDir, 'animations');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+};
+const wrap = (fn) => async (...a) => {
+  try { return { ok: true, ...(await fn(...a)) }; } catch (e) { return { ok: false, error: e.message }; }
+};
+let mixamoBusy = false;
+const busyWrap = (fn) => wrap(async (...a) => {
+  if (mixamoBusy) throw new Error('Mixamo is already downloading. Wait for it to finish.');
+  mixamoBusy = true;
+  try { return await fn(...a); } finally { mixamoBusy = false; }
+});
+ipcMain.handle('mixamo:status', wrap(() => mixamo.status()));
+ipcMain.handle('mixamo:connect', wrap(() => mixamo.connect(win)));
+ipcMain.handle('mixamo:signOut', wrap(() => mixamo.signOut()));
+ipcMain.handle('mixamo:search', wrap((_e, q, page) => mixamo.search(q, page)));
+ipcMain.handle('mixamo:getPack', busyWrap((_e, keys) =>
+  mixamo.getPack(keys && keys.length ? keys : null, animDir(), (p) => send('mixamo:progress', p))));
+ipcMain.handle('mixamo:getOne', busyWrap((_e, product, useFor) =>
+  mixamo.getOne(product, useFor, animDir(), (p) => send('mixamo:progress', p))));
+
 ipcMain.handle('assets:choose', async () => {
   const r = await dialog.showOpenDialog(win, {
     title: 'Folder with your 3D models and music',

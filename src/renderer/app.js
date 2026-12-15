@@ -304,7 +304,7 @@ document.querySelectorAll('.tab').forEach((t) =>
 
 // ------------------------------------------------------------ 3D stories
 
-const story = { ideas: [], idea: null, scriptPrompt: '', scriptFile: '', script: null };
+const story = { ideas: [], idea: null, scriptPrompt: '', scriptFile: '', script: null, batch: null };
 const esc = (t) => String(t ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 function showErr(id, msg) {
@@ -365,8 +365,13 @@ function renderIdeas() {
       <div class="btns">
         <button class="gold small-btn accept">Accept</button>
         <button class="ghost small-btn reject">Reject</button>
+        <label class="check pick"><input type="checkbox" ${idea.picked ? 'checked' : ''} /> Pick for batch</label>
       </div>`;
     d.querySelector('.accept').onclick = () => acceptIdea(idea);
+    d.querySelector('.pick input').onchange = (e) => {
+      idea.picked = e.target.checked;
+      updateBatchRow();
+    };
     d.querySelector('.reject').onclick = async () => {
       idea.rejected = true;
       await window.api.story.record(idea, 'rejected');
@@ -379,6 +384,35 @@ function renderIdeas() {
     list.appendChild(d);
   }
 }
+
+function updateBatchRow() {
+  const picked = story.ideas.filter((i) => i.picked && !i.rejected);
+  $('#batchRow').classList.toggle('hidden', picked.length < 2);
+  $('#batchCount').textContent = picked.length >= 2 ? `${picked.length} ideas picked` : '';
+}
+
+$('#batchScripts').addEventListener('click', async () => {
+  const picked = story.ideas.filter((i) => i.picked && !i.rejected);
+  if (picked.length < 2) return;
+  for (const i of picked) await window.api.story.record(i, 'accepted');
+  const res = await window.api.story.scriptPrompt(picked.map(({ picked: _p, rejected: _r, ...rest }) => rest));
+  if (!res.ok) return showErr('#scriptErr', res.error);
+  story.scriptPrompt = res.prompt;
+  story.idea = null;
+  story.ideas = story.ideas.filter((i) => !i.picked);
+  renderIdeas();
+  updateBatchRow();
+  $('#scriptCard').classList.remove('hidden');
+  $('#chosenIdea').innerHTML = `<b>Batch: ${picked.length} stories</b>${picked.map((i) => esc(i.title)).join(' · ')}`;
+  $('#scriptReply').value = '';
+  $('#scriptReport').classList.add('hidden');
+  $('#makeRow').classList.add('hidden');
+  $('#projectRow').classList.add('hidden');
+  $('#batchMakeRow').classList.add('hidden');
+  showErr('#scriptErr', '');
+  await copyWithFeedback($('#copyScript'), story.scriptPrompt);
+  $('#scriptCard').scrollIntoView({ behavior: 'smooth' });
+});
 
 async function acceptIdea(idea) {
   await window.api.story.record(idea, 'accepted');
@@ -394,6 +428,8 @@ async function acceptIdea(idea) {
   $('#scriptReport').classList.add('hidden');
   $('#makeRow').classList.add('hidden');
   $('#projectRow').classList.add('hidden');
+  $('#batchMakeRow').classList.add('hidden');
+  story.batch = null;
   showErr('#scriptErr', '');
   await copyWithFeedback($('#copyScript'), story.scriptPrompt);
   $('#scriptCard').scrollIntoView({ behavior: 'smooth' });
@@ -406,6 +442,21 @@ $('#checkScript').addEventListener('click', async () => {
   const res = await window.api.story.parseScript(reply);
   if (!res.ok) return showErr('#scriptErr', res.error);
   showErr('#scriptErr', '');
+  if (res.batch) {
+    story.batch = res.batch.filter((b) => b.scriptFile);
+    story.scriptFile = '';
+    $('#scriptReport').innerHTML = `<h4>${story.batch.length} stories ready</h4>` + res.batch.map((b) => b.error
+      ? `<div class="warn">⚠ ${esc(b.error)}</div>`
+      : `<div style="margin:6px 0"><b>${esc(b.script.title)}</b> · ${b.report.shots} shots · about ${b.report.seconds} s` +
+        `${(b.warnings || []).length ? ` · <span class="warn">${b.warnings.length} warning(s)</span>` : ''}</div>`).join('');
+    $('#scriptReport').classList.remove('hidden');
+    $('#makeRow').classList.add('hidden');
+    $('#projectRow').classList.add('hidden');
+    $('#batchMakeRow').classList.remove('hidden');
+    return;
+  }
+  story.batch = null;
+  $('#batchMakeRow').classList.add('hidden');
   story.script = res.script;
   story.scriptFile = res.scriptFile;
   const r = res.report;
@@ -414,14 +465,33 @@ $('#checkScript').addEventListener('click', async () => {
     <h4>${esc(res.script.title)}</h4>
     <div>${r.shots} shots · ${r.words} words · about ${r.seconds} seconds</div>
     ${(res.warnings || []).map((w) => `<div class="warn">⚠ ${esc(w)}</div>`).join('')}
-    <ol>${res.script.shots.map((s) => `<li><span>${esc(s.shot)}</span>${esc(s.narration || '(no narration)')}</li>`).join('')}</ol>
-    <div class="assets">Your models used: ${a.found.length ? esc(a.found.join(', ')) : 'none'}<br/>
+    <ol>${res.script.shots.map((s) => `<li><span>${esc(s.shot)}</span>${esc(s.narration || '(no narration)')}${
+      (s.characters || []).length ? `<em class="acts">${s.characters.map((c) => esc(`${nameOf(res.script, c.id)}: ${c.action.replace('_', ' ')}`)).join(' · ')}</em>` : ''}</li>`).join('')}</ol>
+    ${(a.notes || []).map((n) => `<div class="warn">⚠ ${esc(n)}</div>`).join('')}
+    ${(a.missing_anims || []).length ? `<button class="ghost small-btn mx-fix" id="mxMissing">Get ${a.missing_anims.length === 1 ? 'this animation' : `these ${a.missing_anims.length} animations`} from Mixamo</button>` : ''}
+    <div class="assets">Cast: ${a.found.length ? esc(a.found.join(', ')) : 'mannequins only'}<br/>
     Built from shapes: ${esc(a.builtin.join(', ') || 'nothing')}<br/>
     Music: ${settings.storyMusic ? (a.music.length ? esc(a.music.join(', ')) : 'none in your music folder') : 'off'}</div>`;
   $('#scriptReport').classList.remove('hidden');
+  $('#mxMissing')?.addEventListener('click', async (e) => {
+    const st = await window.api.mixamo.status();
+    if (!st.ok || !st.connected) {
+      const c = await window.api.mixamo.connect();
+      if (!c.ok || !c.connected) return;
+      mxShow(c);
+    }
+    e.target.disabled = true;
+    await mxPack(a.missing_anims);
+    e.target.textContent = 'Done: check the script again to see the new animations';
+  });
   $('#makeRow').classList.remove('hidden');
   $('#projectRow').classList.remove('hidden');
 });
+
+function nameOf(script, id) {
+  const c = (script.characters || []).find((x) => x.id === id);
+  return c ? c.name : id;
+}
 
 async function queueStory(mode) {
   if (!story.scriptFile) return;
@@ -462,3 +532,100 @@ $('#makeTemplates').addEventListener('click', async () => {
     ? 'Done: the folder is open. Dress a set in Blender, then save it into the sets folder (e.g. sets/office.blend).'
     : res.error;
 });
+
+async function queueBatch(mode) {
+  if (!story.batch || !story.batch.length) return;
+  const items = story.batch.map((b) => ({ scriptFile: b.scriptFile, title: b.script.title }));
+  const res = await window.api.story.makeMany(items, mode);
+  if (!res.ok) showErr('#scriptErr', res.error);
+}
+$('#batchMake').addEventListener('click', () => queueBatch(settings.storyQuality || 'final'));
+$('#batchPreview').addEventListener('click', () => queueBatch('preview'));
+
+
+// ------------------------------------------------------------------ Mixamo
+
+const MX_USES = [
+  ['', 'Use for: by its name'], ['idle', 'Standing'], ['walk', 'Walking in'], ['run', 'Running out'],
+  ['sneak', 'Sneaking'], ['talk', 'Talking'], ['point', 'Pointing'], ['sit', 'Sitting'], ['drink', 'Drinking'],
+  ['collapse', 'Collapsing / lying dead'], ['nervous', 'Nervous'], ['look', 'Looking around'],
+  ['hands_up', 'Hands up'], ['turn', 'Turning round'], ['open_door', 'Door (open / lock)'], ['knock', 'Knocking'],
+  ['pickup', 'Picking up'], ['phone', 'Phone call'], ['type', 'Typing'], ['cry', 'Crying'], ['angry', 'Angry'],
+  ['think', 'Thinking'],
+];
+const mx = { query: '', page: 1, pages: 1 };
+
+function mxShow(st) {
+  const on = !!(st && st.connected);
+  $('#mxStatus').textContent = on
+    ? `Connected${st.character ? ` · animations are made for ${st.character}` : ''}${st.error ? ` · ${st.error}` : ''}`
+    : 'Not connected. Sign in with your free Adobe account; Reel Studio never sees your password.';
+  $('#mxConnect').classList.toggle('hidden', on);
+  $('#mxSignOut').classList.toggle('hidden', !on);
+  $('#mxTools').classList.toggle('hidden', !on);
+}
+
+async function mxStatus() {
+  const r = await window.api.mixamo.status();
+  mxShow(r.ok ? r : { connected: false });
+}
+
+$('#mxConnect').addEventListener('click', async () => {
+  $('#mxStatus').textContent = 'Sign in to Mixamo in the window that opened. It closes by itself when you are in.';
+  const r = await window.api.mixamo.connect();
+  if (r.ok) mxShow(r); else $('#mxStatus').textContent = r.error;
+});
+$('#mxSignOut').addEventListener('click', async () => {
+  await window.api.mixamo.signOut();
+  mxShow({ connected: false });
+  $('#mxResults').innerHTML = '';
+});
+
+async function mxPack(keys) {
+  $('#mxProgress').textContent = 'Starting…';
+  const r = await window.api.mixamo.getPack(keys || null);
+  if (!r.ok) { $('#mxProgress').textContent = r.error; mxStatus(); return; }
+  const parts = [`${r.saved.length} downloaded`];
+  if (r.skipped) parts.push(`${r.skipped} already there`);
+  if (r.failed.length) parts.push(`failed: ${r.failed.map((f) => `${f.key} (${f.error})`).join('; ')}`);
+  $('#mxProgress').textContent = `Done: ${parts.join(', ')}.`;
+}
+$('#mxPack').addEventListener('click', () => mxPack(null));
+
+async function mxSearch(page) {
+  const q = $('#mxQuery').value.trim();
+  if (!q) return;
+  mx.query = q;
+  mx.page = page || 1;
+  if (mx.page === 1) $('#mxResults').innerHTML = '<div class="muted small">Searching…</div>';
+  const r = await window.api.mixamo.search(q, mx.page);
+  if (!r.ok) { $('#mxResults').innerHTML = `<div class="warn">${esc(r.error)}</div>`; mxStatus(); return; }
+  mx.pages = r.pages || 1;
+  if (mx.page === 1) $('#mxResults').innerHTML = '';
+  if (!r.results.length && mx.page === 1) $('#mxResults').innerHTML = '<div class="muted small">Nothing found.</div>';
+  for (const item of r.results) {
+    const el = document.createElement('div');
+    el.className = 'mx-item';
+    el.innerHTML = `${item.thumb ? `<img src="${esc(item.thumb)}" alt="" loading="lazy"/>` : ''}
+      <b>${esc(item.name)}</b><span class="desc">${esc(item.description)}</span>
+      <select>${MX_USES.map(([v, t]) => `<option value="${v}">${esc(t)}</option>`).join('')}</select>
+      <button class="ghost">Add to my animations</button>`;
+    el.querySelector('img')?.addEventListener('mouseenter', (e) => { if (item.thumbAnimated) e.target.src = item.thumbAnimated; });
+    el.querySelector('button').addEventListener('click', async (e) => {
+      const b = e.target;
+      b.disabled = true;
+      b.textContent = 'Downloading…';
+      const res = await window.api.mixamo.getOne({ id: item.id, name: item.name }, el.querySelector('select').value);
+      b.textContent = res.ok ? 'Added ✓' : 'Try again';
+      b.disabled = res.ok;
+      if (!res.ok) $('#mxProgress').textContent = res.error;
+    });
+    $('#mxResults').appendChild(el);
+  }
+  $('#mxMore').classList.toggle('hidden', mx.page >= mx.pages);
+}
+$('#mxSearch').addEventListener('click', () => mxSearch(1));
+$('#mxQuery').addEventListener('keydown', (e) => { if (e.key === 'Enter') mxSearch(1); });
+$('#mxNext').addEventListener('click', () => mxSearch(mx.page + 1));
+window.api.mixamo.onProgress((p) => { $('#mxProgress').textContent = p.message || ''; });
+mxStatus();
