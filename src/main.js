@@ -73,6 +73,7 @@ function defaultSettings() {
     storySfx: true,
     storyReveal: true,
     storyLabels: true,
+    storyCameraMotion: 'normal',
   };
 }
 

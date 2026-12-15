@@ -1687,6 +1687,87 @@ def _camera_moves(shot_type, focus, set_origin, size=0.3, ceiling=False, variant
         f + Vector((0, 0, 0.9)), f + Vector((0, 0, 0.9)), None
 
 
+# ----------------------------------------------------------------- camera moves
+
+MOVES = {   # moves that suit each shot type, in order of preference
+    "closeup": ["push_in", "orbit", "pull_out", "truck"],
+    "overhead": ["spin", "push_in"],
+    "character": ["orbit", "push_in", "crane_down", "truck", "tilt"],
+    "low": ["crane_up", "push_in", "orbit"],
+    "reveal": ["push_in"],
+    "wide": ["truck", "crane_down", "pan", "pull_out"],
+    "establishing": ["crane_down", "pan"],
+    "dolly": ["truck"],
+    "lineup": ["truck"],
+}
+ALL_MOVES = {"push_in", "pull_out", "orbit", "pan", "tilt", "crane_down", "crane_up", "truck", "spin", "follow",
+             "static"}
+
+
+def smooth(u):
+    """Ease in and out (smootherstep): moves start and land gently."""
+    return u * u * u * (u * (6 * u - 15) + 10)
+
+
+def pick_move(stype, wanted, si, last, walking):
+    if wanted in ALL_MOVES:
+        return wanted
+    if walking:
+        return "follow"
+    group = {"closeup_prop": "closeup", "clue": "closeup", "insert": "closeup", "top": "overhead",
+             "medium": "character", "portrait": "character", "face": "reveal", "low_angle": "low"}.get(stype, stype)
+    options = MOVES.get(group, ["push_in", "orbit", "truck"])
+    pick = options[si % len(options)]
+    if pick == last and len(options) > 1:
+        pick = options[(si + 1) % len(options)]
+    return pick
+
+
+def camera_path(move, p1, t1, strength, side):
+    """Returns f(u) -> (camera, target) for u in 0..1, ending on the framing (p1, t1)."""
+    r = p1 - t1
+    flat = Vector((r.x, r.y, 0))
+    tangent = Vector((-flat.y, flat.x, 0)).normalized() if flat.length > 1e-4 else Vector((1, 0, 0))
+    s = strength
+    k = min(1.0, r.length / 2.5)   # slides, cranes and tilts shrink for close subjects (keeps them in frame)
+
+    def path(u):
+        e = smooth(u)
+        if move == "push_in":
+            return t1 + r * (1 + 0.6 * s * (1 - e)), t1
+        if move == "pull_out":
+            return t1 + r * (0.75 + 0.5 * s * e), t1
+        if move == "orbit":
+            return _orbit(p1, t1, side * (-38 * s * (1 - e) + 8 * s * e)), t1
+        if move == "pan":
+            return p1 + (t1 - p1) * 0.08 * e, t1 + tangent * (side * 1.6 * s * k * (1 - e))
+        if move == "tilt":
+            return t1 + r * (1 + 0.15 * (1 - e)), t1 + Vector((0, 0, -0.85 * s * k * (1 - e)))
+        if move == "crane_down":
+            return p1 + Vector((0, 0, 1.0 * s * k * (1 - e))), t1 + Vector((0, 0, -0.2 * s * k * (1 - e)))
+        if move == "crane_up":
+            return p1 + Vector((0, 0, -0.6 * s * k * (1 - e))), t1
+        if move == "truck":
+            return p1 + tangent * (side * 1.3 * s * k * (1 - e)), t1 + tangent * (side * 0.35 * s * k * (1 - e))
+        if move == "spin":
+            return _orbit(p1, t1, side * 55 * s * (1 - e)) + Vector((0, 0, 0.5 * s * k * (1 - e))), t1
+        if move == "follow":
+            return p1 + tangent * (side * 0.5 * s * k * (1 - e)), t1
+        return p1, t1   # static
+    return path
+
+
+def clamp_inside(c, L):
+    """Keep cameras inside an interior set (no shooting through walls or the ceiling)."""
+    if not L.ceiling:
+        return c
+    o = L.origin
+    x = min(max(c.x, o.x - W / 2 + 0.3), o.x + W / 2 - 0.3)
+    y = min(max(c.y, o.y - 4.0), o.y + D - 0.35)
+    z = min(max(c.z, 0.2), H - 0.18)
+    return Vector((x, y, z))
+
+
 # ----------------------------------------------------------------- render settings
 
 def configure_render(scene, plan, mode, engine_override):
@@ -1841,6 +1922,8 @@ def build(plan, assets_dir):
     used_angles = {}
     labels = []
     labelled = set()
+    last_move = None
+    follow_targets = []
     # -- rigged characters (Mixamo) when the user supplied characters + animations
     char_specs = {c["id"]: c for c in plan.get("characters", [])}
     actors = {}
@@ -1940,33 +2023,50 @@ def build(plan, assets_dir):
             shift = Vector((cx * 0.8, 0, 0))
             p0, p1, t0, t1 = p0 + shift, p1 + shift, t0 + shift, t1 + shift
         cam, target = make_camera(f"CAM_{si + 1:02d}", lens)
-        # Ease-out push (quick start, gentle settle) plus a slow handheld drift.
-        shake = float(fx.get("handheld", 1.0)) * {"overhead": 0.3, "establishing": 0.5, "lineup": 0.5}.get(stype, 1.0)
+        # Camera move for this shot (push in, orbit, pan, tilt, crane, slide, follow...), eased in and out.
+        walking = [a["id"] for a in appearances
+                   if (a.get("action") or "") in ("walk", "enter", "run", "exit", "leave")
+                   and (a["id"] == focus_id or stype in ("wide", "establishing"))]
+        move = pick_move(stype, shot.get("move"), si + variant, last_move, bool(walking) and not door_people)
+        if normal is not None and door_people:
+            move = "truck"
+        last_move = move
+        strength = float(fx.get("camera_motion", 1.0))
+        side = (1, -1)[(si + variant) % 2]
+        path = camera_path(move, p1, t1, strength, side)
+        shake = float(fx.get("handheld", 0.0)) * {"overhead": 0.3, "establishing": 0.5, "lineup": 0.5}.get(stype, 1.0)
         dist = max(0.3, (p1 - t1).length)
-        amp = dist * 0.0015 * shake        # a slow, barely-there drift (not shake)
-        if stype in ("closeup", "closeup_prop", "clue", "insert", "overhead", "top"):
-            amp = 0.0
+        amp = 0.0 if stype in ("closeup", "closeup_prop", "clue", "insert", "overhead", "top") else dist * 0.0015 * shake
         rng = random.Random(f"{plan.get('title')}-{si}")
-        n = max(2, (f1 - f0) // 24)
+        n = max(3, (f1 - f0) // 6)
+        fe = empty(f"CAM_{si + 1:02d}_focus") if dof else None
+        first_c, first_t = path(0.0)
         for k in range(n + 1):
             u = k / n
-            e = 1 - (1 - u) ** 3
             fr = f0 + round(u * (f1 - f0))
-            jit = (lambda a: Vector((rng.uniform(-a, a), rng.uniform(-a, a), rng.uniform(-a, a)))) if 0 < k < n else (lambda a: Vector())
-            cam.location = p0.lerp(p1, e) + jit(amp * 0.35)
+            c, t = path(u)
+            if amp and 0 < k < n:
+                c = c + Vector((rng.uniform(-amp, amp), rng.uniform(-amp, amp), rng.uniform(-amp, amp))) * 0.35
+            cam.location = clamp_inside(c, L)
             cam.keyframe_insert("location", frame=fr)
-            target.location = t0.lerp(t1, e) + jit(amp)
+            target.location = t
             target.keyframe_insert("location", frame=fr)
+            if fe is not None:   # rack focus: start a little in front of the subject, pull onto it
+                near = first_t + (first_c - first_t) * 0.4
+                w = min(1.0, (fr - f0) / 14.0)
+                fe.location = near.lerp(t, smooth(w))
+                fe.keyframe_insert("location", frame=fr)
+        # whip-pan out of the shot just before the reveal
+        if si + 1 < len(shots) and shots[si + 1].get("shot") == "reveal" and f1 - f0 > 20:
+            c, t = path(1.0)
+            tangent = Vector((-(c - t).y, (c - t).x, 0)).normalized()
+            target.location = t + tangent * 3.5 * side
+            target.keyframe_insert("location", frame=f1)
+            target.location = t
+            target.keyframe_insert("location", frame=f1 - 6)
+        if walking:
+            follow_targets.append((target, walking[0], si))
         if dof:
-            # rack focus: start focused a little in front of the subject, pull onto it
-            fe = empty(f"CAM_{si + 1:02d}_focus")
-            near = t0 + (p0 - t0) * 0.4
-            fe.location = near
-            fe.keyframe_insert("location", frame=f0)
-            fe.location = t0.lerp(t1, 0.3)
-            fe.keyframe_insert("location", frame=min(f1, f0 + 16))
-            fe.location = t1
-            fe.keyframe_insert("location", frame=f1)
             cam.data.dof.use_dof = True
             cam.data.dof.focus_object = fe
             cam.data.dof.aperture_fstop = dof[1] * 0.85
@@ -2087,6 +2187,21 @@ def build(plan, assets_dir):
                 props[h]["on"].append((f0, f1))
         progress("blender", 25 + 55 * (si + 1) / len(shots), f"Shot {si + 1} of {len(shots)} set up")
 
+    # "follow" shots: the camera's aim tracks the walking person
+    for target, cid, si in follow_targets:
+        obj = actors[cid].root if cid in actors else bpy.data.objects.get(f"CHR_{cid}_{si}")
+        if obj is None:
+            continue
+        h = float(char_specs.get(cid, {}).get("height", 1.75))
+        for fc_path in ("location",):
+            target.animation_data_clear()
+        target.location = (0, 0, h * 0.7)
+        c = target.constraints.new("COPY_LOCATION")
+        c.target = obj
+        c.use_offset = True
+        cam = bpy.data.objects.get(f"CAM_{si + 1:02d}")
+        if cam is not None and cam.data.dof.use_dof:
+            cam.data.dof.focus_object = target
     scene["_labels"] = 0
     build.labels = labels
     # Real characters get no outline (it traces eyes and nose on a real face); the reveal's red rim
@@ -2162,7 +2277,8 @@ def export_labels(scene, labels, path):
     out = []
     for lb in labels:
         pts = []
-        for fr in (lb["f0"] + 6, lb["f1"]):
+        span = max(1, lb["f1"] - lb["f0"] - 6)
+        for fr in [lb["f0"] + 6 + round(span * i / 4) for i in range(5)]:
             scene.frame_set(fr)
             if lb.get("obj") is not None:
                 p = lb["obj"].matrix_world.translation + lb["offset"]
@@ -2171,7 +2287,7 @@ def export_labels(scene, labels, path):
             v = world_to_camera_view(scene, lb["cam"], p)
             pts.append([round(v.x, 4), round(v.y, 4)])
         if v.z > 0:
-            out.append({"shot": lb["shot"], "text": lb["text"], "p0": pts[0], "p1": pts[1]})
+            out.append({"shot": lb["shot"], "text": lb["text"], "p0": pts[0], "p1": pts[-1], "pts": pts})
     with open(path, "w", encoding="utf-8") as f:
         json.dump(out, f, indent=1)
     scene.frame_set(1)

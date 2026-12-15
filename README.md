@@ -59,6 +59,7 @@ Change what you like, but keep the frame count: the app always renders frames 1 
 - **Different angles.** Each time a subject comes back, it's filmed from a different side, angle, height and lens. The camera is steady by default; "Slight camera drift" is optional.
 - **Highlights where they belong.** A clue glows only while the camera is on it (or in the flashback), and the culprit only in the reveal. Real characters get a red rim light instead of an outline, so faces stay clean.
 - **On-screen labels.** The first close-up of a clue, a part of the set or a person gets a tag that points at it ("SPARE KEY", "MRS. HALE"). Props take their label from the script.
+- **Camera moves.** Every shot gets a smooth, eased move that suits it: push in, pull out, orbit, pan, tilt (from the feet up), crane up or down, sideways slide, overhead rotation, or follow (tracking someone who walks in). Consecutive shots never repeat a move, moves shrink for close-ups so the subject stays in frame, and the shot before the reveal ends on a whip-pan. Claude can choose a `move` per shot; otherwise the app picks one. "Camera movement" in settings can be Calm, Normal or Dynamic.
 - **Readable reveal.** The culprit's name wraps and resizes to always fit the screen.
 
 **You need:** Blender 4.2 or newer (5.x recommended) installed normally. The app finds it in `C:\Program Files\Blender Foundation`, or you can choose `blender.exe` yourself. An NVIDIA GPU makes rendering much faster.

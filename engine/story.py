@@ -54,6 +54,8 @@ FEATURES = {
     "vault": ["door", "vault_door", "table"],
     "kitchen": ["door", "fridge", "counter", "table"],
 }
+CAMERA_MOVES = ["push_in", "pull_out", "orbit", "pan", "tilt", "crane_down", "crane_up", "truck", "spin", "follow",
+                "static"]
 MAX_WORDS_PER_SHOT = 9   # longer lines are split into several shots so the picture keeps changing
 PLACES = ["left", "center", "right", "back", "front", "door", "back_left", "back_right"]
 ACCESSORIES = ["none", "hat", "cap", "glasses", "mask", "hair", "long_hair", "tie", "apron"]
@@ -316,6 +318,10 @@ THE BUILDING BLOCKS (use only these exact words)
   their names shown), low (low angle on a person)
 - Set features the camera can focus on (use as "focus"):
 {chr(10).join(f"  {k}: {', '.join(v)}" for k, v in FEATURES.items())}
+- Camera moves (optional "move" per shot; leave it out and the app picks a fitting one):
+  push_in (slowly closer), pull_out (reveal the surroundings), orbit (circle around), pan (swing over to the
+  subject), tilt (from the floor up to the subject), crane_down / crane_up (rise or descend), truck (slide
+  sideways), spin (overhead rotation), follow (track someone walking), static
 - Character actions: {", ".join(ACTIONS)}
   walk = enters from the door to their place; run = leaves through the door; turn = starts with their back to
   us and turns around; lying = lies on the floor (a victim); fall = collapses during the shot; drink = drinks
@@ -525,6 +531,7 @@ def normalize_script(data):
             "shot": stype, "location": lid, "characters": apps, "focus": focus, "highlight": highlight,
             "narration": narration, "text": str(s.get("text") or "").strip()[:32],
             "flashback": bool(s.get("flashback")),
+            "move": pick(s.get("move"), CAMERA_MOVES, ""),
         })
     shots = split_long_shots(shots, prop_ids)
     if len(shots) < 3:
@@ -623,6 +630,7 @@ def split_long_shots(shots, prop_ids):
             sub = dict(s, narration=text)
             if k > 0:
                 sub["text"] = ""
+                sub["move"] = ""
                 sub["characters"] = [dict(a, action=CONTINUE_ACTION.get(a["action"], a["action"]))
                                      for a in s["characters"]]
                 if s["shot"] in ("reveal", "lineup"):
@@ -1144,7 +1152,8 @@ def fit_title(text, width=940, max_size=190, max_lines=3):
 
 
 def label_lines(labels, timed):
-    """Callout tags next to the object the camera is studying: a ring on the object, a line, a tag."""
+    """Callout tags next to the object the camera is studying: a ring on the object, a line, a tag.
+    Positions come from Blender at several moments in the shot, so the tag follows a moving camera."""
     out = []
     for lb in labels:
         s = timed[lb["shot"]]
@@ -1152,26 +1161,31 @@ def label_lines(labels, timed):
         b = s["start"] + s["duration"] - 0.1
         if b - a < 0.6:
             continue
-        (x0, y0), (x1, y1) = lb["p0"], lb["p1"]
-        if not (0.08 < x1 < 0.92 and 0.1 < y1 < 0.9):
+        pts = lb.get("pts") or [lb["p0"], lb["p1"]]
+        if not all(0.06 < x < 0.94 and 0.08 < y < 0.92 for x, y in pts):
             continue
-        X0, Y0, X1, Y1 = x0 * W, (1 - y0) * H, x1 * W, (1 - y1) * H
-        up = Y1 > H * 0.42            # tag above the object if it sits low, below if it sits high
+        P = [(x * W, (1 - y) * H) for x, y in pts]
+        up = sum(p[1] for p in P) / len(P) > H * 0.42   # tag above the object if it sits low
         dy = -230 if up else 230
-        tx = min(max(X1, 260), W - 260)
         text = lb["text"].upper().replace("{", "(").replace("}", ")")
-        mv = f"\\move({X0:.0f},{Y0:.0f},{X1:.0f},{Y1:.0f})"
-        out.append(f"Dialogue: 3,{ass_time(a)},{ass_time(b)},LabelDot,,0,0,0,,"
-                   f"{{{mv}\\fad(150,150)\\p1}}m -22 0 b -22 -29 22 -29 22 0 b 22 29 -22 29 -22 0 "
-                   f"m -14 0 b -14 18 14 18 14 0 b 14 -18 -14 -18 -14 0{{\\p0}}")
-        lx, ly = tx - X1, dy + (40 if up else -40)
-        length = max(1.0, (lx ** 2 + ly ** 2) ** 0.5)
-        nx, ny = -ly / length * 3, lx / length * 3
-        out.append(f"Dialogue: 3,{ass_time(a)},{ass_time(b)},LabelDot,,0,0,0,,"
-                   f"{{{mv}\\fad(150,150)\\p1}}m {nx:.0f} {ny:.0f} l {lx + nx:.0f} {ly + ny:.0f} "
-                   f"l {lx - nx:.0f} {ly - ny:.0f} l {-nx:.0f} {-ny:.0f}{{\\p0}}")
-        out.append(f"Dialogue: 4,{ass_time(a)},{ass_time(b)},Label,,0,0,0,,"
-                   f"{{\\move({tx - X1 + X0:.0f},{Y0 + dy:.0f},{tx:.0f},{Y1 + dy:.0f})\\fad(150,150)}}{text}")
+        seg = (b - a) / (len(P) - 1)
+        for i in range(len(P) - 1):
+            ta, tb = a + seg * i, a + seg * (i + 1)
+            fad = f"\\fad({150 if i == 0 else 0},{150 if i == len(P) - 2 else 0})"
+            (X0, Y0), (X1, Y1) = P[i], P[i + 1]
+            tx0, tx1 = min(max(X0, 260), W - 260), min(max(X1, 260), W - 260)
+            mv = f"\\move({X0:.0f},{Y0:.0f},{X1:.0f},{Y1:.0f})"
+            out.append(f"Dialogue: 3,{ass_time(ta)},{ass_time(tb)},LabelDot,,0,0,0,,"
+                       f"{{{mv}{fad}\\p1}}m -22 0 b -22 -29 22 -29 22 0 b 22 29 -22 29 -22 0 "
+                       f"m -14 0 b -14 18 14 18 14 0 b 14 -18 -14 -18 -14 0{{\\p0}}")
+            lx, ly = tx0 - X0, dy + (40 if up else -40)
+            length = max(1.0, (lx ** 2 + ly ** 2) ** 0.5)
+            nx, ny = -ly / length * 3, lx / length * 3
+            out.append(f"Dialogue: 3,{ass_time(ta)},{ass_time(tb)},LabelDot,,0,0,0,,"
+                       f"{{{mv}{fad}\\p1}}m {nx:.0f} {ny:.0f} l {lx + nx:.0f} {ly + ny:.0f} "
+                       f"l {lx - nx:.0f} {ly - ny:.0f} l {-nx:.0f} {-ny:.0f}{{\\p0}}")
+            out.append(f"Dialogue: 4,{ass_time(ta)},{ass_time(tb)},Label,,0,0,0,,"
+                       f"{{\\move({tx0:.0f},{Y0 + dy:.0f},{tx1:.0f},{Y1 + dy:.0f}){fad}}}{text}")
     return out
 
 
@@ -1397,7 +1411,8 @@ def prepare(a, settings, script, work, mode):
 
     fx = {"fog": settings.get("storyFog", True), "glow": settings.get("storyGlow", True),
           "motion_blur": settings.get("storyMotionBlur", True),
-          "handheld": 1.0 if settings.get("storyHandheld", True) else 0.0}
+          "handheld": 1.0 if settings.get("storyHandheld", False) else 0.0,
+          "camera_motion": {"calm": 0.6, "normal": 1.0, "dynamic": 1.45}.get(settings.get("storyCameraMotion", "normal"), 1.0)}
     surfaces, hdri, used = ({}, None, [])
     if settings.get("storyTextures", True):
         surfaces, hdri, used = fetch_looks(script, a.models_dir, script["title"], settings.get("storyTextureRes", "1k"))
