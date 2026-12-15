@@ -70,6 +70,8 @@ function defaultSettings() {
     storyMotionBlur: true,
     storyHandheld: true,
     storyGrade: true,
+    storySfx: true,
+    storyReveal: true,
   };
 }
 
@@ -657,7 +659,7 @@ ipcMain.handle('blender:open', (_e, file) => {
 });
 ipcMain.handle('assets:open', () => {
   const dir = loadSettings().assetsDir;
-  for (const sub of ['characters', 'props', 'music']) fs.mkdirSync(path.join(dir, sub), { recursive: true });
+  for (const sub of ['characters', 'animations', 'props', 'music', 'sets']) fs.mkdirSync(path.join(dir, sub), { recursive: true });
   return shell.openPath(dir);
 });
 ipcMain.handle('assets:choose', async () => {
