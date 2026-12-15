@@ -220,7 +220,7 @@ def load_user_materials(assets_dir):
 def outline_material():
     if "Outline" in bpy.data.materials:
         return bpy.data.materials["Outline"]
-    m = material("Outline", "#000000", rough=1.0, emission=ACCENT, strength=6.0)
+    m = material("Outline", "#000000", rough=1.0, emission=ACCENT, strength=2.2)
     try:
         m.use_backface_culling = True
     except Exception:
@@ -504,6 +504,11 @@ class Location:
         self.textures = {}  # "floor" / "wall" / "furniture" -> downloaded texture set
         self.custom = False  # True when the set comes from the user's own .blend
         self.ceiling = False
+        self.features = {}   # name -> (local position, size, direction the camera should look from)
+        self.door_hinge = None
+
+    def feature(self, name, pos, size, normal=(0, -1, 0)):
+        self.features[name] = (Vector(pos), size, Vector(normal).normalized())
 
     def surface(self, kind, color, rough=0.6, tint=None):
         """Best material for a surface: the user's materials.blend, then downloaded textures, then flat colour."""
@@ -547,9 +552,16 @@ def build_room(loc, pal, back=True, left=True, right=True, door=True):
     if left:
         mesh("wall_left", "box", (0.2, D + 2, H), (-W / 2 - 0.1, D / 2 - 0.5, H / 2), mat=wall, parent=r)
         if door:
-            mesh("door", "box", (0.08, 1.0, 2.2), (-W / 2 + 0.02, 2.4, 1.1), mat=trim, parent=r, bevel=0.01)
-            mesh("door_knob", "sphere", (0.07, 0.07, 0.07), (-W / 2 + 0.09, 2.0, 1.0),
-                 mat=material("brass", "#b08a45", rough=0.3, metal=1.0), parent=r)
+            # the door swings on a hinge so stories can open, close and lock it
+            mesh("door_frame", "box", (0.1, 1.2, 2.32), (-W / 2 + 0.01, 2.4, 1.16), mat=trim, parent=r)
+            hinge = empty("door_hinge", (-W / 2 + 0.07, 1.9, 0), r)
+            dmat = material(f"{loc.id}_door", "#4a3528", rough=0.5)
+            mesh("door", "box", (0.06, 1.0, 2.2), (0, 0.5, 1.1), mat=dmat, parent=hinge, bevel=0.01)
+            brass = material("brass", "#b08a45", rough=0.3, metal=1.0)
+            mesh("door_knob", "sphere", (0.07, 0.07, 0.07), (0.06, 0.88, 1.0), mat=brass, parent=hinge)
+            mesh("door_lock", "box", (0.02, 0.06, 0.1), (0.04, 0.88, 1.12), mat=brass, parent=hinge)
+            loc.door_hinge = hinge
+            loc.feature("door", (-W / 2 + 0.1, 2.78, 1.05), 0.45, (1, 0, 0))
     if right:
         mesh("wall_right", "box", (0.2, D + 2, H), (W / 2 + 0.1, D / 2 - 0.5, H / 2), mat=wall, parent=r)
     if back and left and right:
@@ -706,6 +718,31 @@ def build_set(loc):
 
     if not hasattr(loc, "lamp"):
         loc.lamp = (0, 4, 2.8)
+    add_features(loc)
+
+
+FEATURE_SPOTS = {
+    "apartment": {"window": ((W / 2 - 0.05, 4.2, 1.7), 0.9, (-1, 0, 0)), "sofa": ((0, 6.3, 0.6), 1.3, (0, -1, 0)),
+                  "table": ((0, 4.6, 0.45), 0.6, (0, -1, 0))},
+    "office": {"desk": ((0, 5.3, 0.8), 0.9, (0, -1, 0)), "window": ((-1.8, D - 0.05, 1.8), 0.9, (0, -1, 0)),
+               "cabinet": ((3.2, 6.3, 0.9), 0.7, (0, -1, 0))},
+    "museum": {"pedestal": ((0, 5.2, 1.2), 0.5, (0, -1, 0)), "painting": ((0, D - 0.05, 2.0), 0.9, (0, -1, 0)),
+               "bench": ((0, 2.2, 0.4), 0.8, (0, -1, 0))},
+    "alley": {"dumpster": ((2.9, 4.6, 0.9), 0.9, (0, -1, 0)), "streetlamp": ((-2.7, 5.6, 3.0), 0.6, (0, -1, 0)),
+              "puddle": ((0.4, 3.0, 0.02), 0.8, (0, -1, 0))},
+    "study": {"bookshelf": ((-1.5, D - 0.4, 1.3), 1.2, (0, -1, 0)), "fireplace": ((2.2, D - 0.5, 0.6), 0.8, (0, -1, 0)),
+              "desk": ((0.3, 4.6, 0.8), 0.9, (0, -1, 0)), "armchair": ((-2.6, 3.4, 0.5), 0.8, (0, -1, 0))},
+    "vault": {"vault_door": ((0, D - 0.3, 1.5), 1.3, (0, -1, 0)), "table": ((0, 4.2, 0.95), 0.7, (0, -1, 0))},
+    "kitchen": {"fridge": ((-3.3, D - 0.8, 1.1), 1.0, (0, -1, 0)), "counter": ((1.0, D - 0.4, 0.95), 0.8, (0, -1, 0)),
+                "table": ((0.5, 4.0, 0.92), 0.8, (0, -1, 0))},
+}
+
+
+def add_features(loc):
+    for name, (pos, size, normal) in FEATURE_SPOTS.get(loc.type, {}).items():
+        loc.feature(name, pos, size, normal)
+    if hasattr(loc, "lamp") and loc.type not in ("alley", "lineup"):
+        loc.feature("lamp", loc.lamp, 0.5, (0, -1, 0))
 
 
 def light(name, kind, loc, energy, color=(1, 1, 1), size=1.0, rot=(0, 0, 0), parent=None):
@@ -887,6 +924,9 @@ def load_user_set(loc, path):
             loc.lamp = (local.x, local.y, local.z)
         elif n == "door":
             loc.places["door"] = (local.x, local.y)
+            loc.feature("door", (local.x, local.y, 1.05), 0.5, (0, -1, 0))
+        elif n.startswith("feature_"):
+            loc.feature(n[8:], (local.x, local.y, local.z), 0.6, (0, -1, 0))
     loc.slots.setdefault("floor", (0.9, 2.6, 0.0))
     if "table" not in loc.slots:
         loc.slots["table"] = (0.0, 4.5, 0.0)
@@ -1222,7 +1262,7 @@ def animate(rig, action, f0, f1, place, cam_pos, target_pos, chair, door):
     to_cam = face_angle(cam_pos.x - place.x, cam_pos.y - place.y)
     to_cam = to_cam * 0.55  # three-quarter turn toward the camera reads better than staring into it
     facing = to_cam
-    if target_pos is not None and action in ("point", "look", "talk"):
+    if target_pos is not None and action in ("point", "look", "talk", "open_door", "lock_door", "knock"):
         facing = face_angle(target_pos.x - place.x, target_pos.y - place.y)
 
     last = {}
@@ -1320,7 +1360,7 @@ def animate(rig, action, f0, f1, place, cam_pos, target_pos, chair, door):
         put(t, place, facing + math.pi)
         put(t + 14, place, facing)
         idle(t + 14, f1)
-    elif action == "point":
+    elif action in ("point", "open_door", "lock_door", "knock"):
         put(f0, place, facing)
         idle(f0, f1)
         up = f0 + min(12, dur // 3)
@@ -1360,6 +1400,7 @@ ACTION_TO_ANIM = {
     "exit": "run", "leave": "run", "point": "point", "look": "look", "talk": "talk", "sit": "sit",
     "turn": "idle", "fall": "collapse", "lying": "collapse", "body": "collapse", "unconscious": "collapse",
     "crouch": "nervous", "hands_up": "hands_up", "drink": "drink",
+    "open_door": "point", "lock_door": "point", "knock": "talk",
 }
 
 
@@ -1487,7 +1528,7 @@ class Actor:
         dur = max(1, f1 - f0)
         to_cam = face_angle(cam_pos.x - place.x, cam_pos.y - place.y) * 0.55
         facing = to_cam
-        if target_pos is not None and action in ("point", "look", "talk"):
+        if target_pos is not None and action in ("point", "look", "talk", "open_door", "lock_door", "knock"):
             facing = face_angle(target_pos.x - place.x, target_pos.y - place.y)
         set_interp("CONSTANT")
         if self.last_end < f0 - 1:
@@ -1574,12 +1615,35 @@ def make_camera(name, lens):
     return o, target
 
 
-def camera_moves(shot_type, focus, set_origin, size=0.3, ceiling=False):
-    """Returns (lens, start_pos, end_pos, start_target, end_target, dof) in world space."""
+def camera_moves(shot_type, focus, set_origin, size=0.3, ceiling=False, variant=0, normal=None):
+    """Returns (lens, start_pos, end_pos, start_target, end_target, dof) in world space.
+    `variant` changes side, angle and height, so the same subject is never filmed the same way twice."""
+    res = _camera_moves(shot_type, focus, set_origin, size, ceiling, variant)
+    if shot_type in ("closeup", "closeup_prop", "clue", "insert", "character", "medium", "portrait",
+                     "reveal", "face", "low", "low_angle"):
+        lens, p0, p1, t0, t1, dof = res
+        az = (0, 28, -28, 45, -12)[variant % 5]
+        if normal is not None and normal.y > -0.5:
+            # e.g. a door on the side wall: film it from inside the room
+            az += math.degrees(math.atan2(normal.x, -normal.y))
+        dz = (0, 0.12, -0.08, 0.2, 0.05)[variant % 5] * (2 if shot_type in ("closeup", "clue", "insert") else 1)
+        p0 = _orbit(p0, focus, az) + Vector((0, 0, dz))
+        p1 = _orbit(p1, focus, az) + Vector((0, 0, dz))
+        lens = lens * (1.0, 0.85, 1.15, 0.9, 1.05)[variant % 5]
+        res = (lens, p0, p1, t0, t1, dof)
+    return res
+
+
+def _orbit(p, centre, degrees):
+    a = math.radians(degrees)
+    d = p - centre
+    return centre + Vector((d.x * math.cos(a) - d.y * math.sin(a), d.x * math.sin(a) + d.y * math.cos(a), d.z))
+
+
+def _camera_moves(shot_type, focus, set_origin, size=0.3, ceiling=False, variant=0):
     O = set_origin
     f = focus
-    rnd = random.Random(str(focus))
-    side = rnd.choice((-1, 1))
+    side = (1, -1)[variant % 2]
     if ceiling and shot_type == "establishing":
         return 16, O + Vector((side * 3.1, -0.6, 2.85)), O + Vector((side * 2.3, 0.3, 2.55)), \
             O + Vector((0, 4.6, 0.7)), O + Vector((0, 4.4, 0.9)), None
@@ -1621,6 +1685,87 @@ def camera_moves(shot_type, focus, set_origin, size=0.3, ceiling=False):
     # default: medium wide
     return 24, f + Vector((side * 1.0, -4.0, 1.9)), f + Vector((side * 0.6, -3.3, 1.8)), \
         f + Vector((0, 0, 0.9)), f + Vector((0, 0, 0.9)), None
+
+
+# ----------------------------------------------------------------- camera moves
+
+MOVES = {   # moves that suit each shot type, in order of preference
+    "closeup": ["push_in", "orbit", "pull_out", "truck"],
+    "overhead": ["spin", "push_in"],
+    "character": ["orbit", "push_in", "crane_down", "truck", "tilt"],
+    "low": ["crane_up", "push_in", "orbit"],
+    "reveal": ["push_in"],
+    "wide": ["truck", "crane_down", "pan", "pull_out"],
+    "establishing": ["crane_down", "pan"],
+    "dolly": ["truck"],
+    "lineup": ["truck"],
+}
+ALL_MOVES = {"push_in", "pull_out", "orbit", "pan", "tilt", "crane_down", "crane_up", "truck", "spin", "follow",
+             "static"}
+
+
+def smooth(u):
+    """Ease in and out (smootherstep): moves start and land gently."""
+    return u * u * u * (u * (6 * u - 15) + 10)
+
+
+def pick_move(stype, wanted, si, last, walking):
+    if wanted in ALL_MOVES:
+        return wanted
+    if walking:
+        return "follow"
+    group = {"closeup_prop": "closeup", "clue": "closeup", "insert": "closeup", "top": "overhead",
+             "medium": "character", "portrait": "character", "face": "reveal", "low_angle": "low"}.get(stype, stype)
+    options = MOVES.get(group, ["push_in", "orbit", "truck"])
+    pick = options[si % len(options)]
+    if pick == last and len(options) > 1:
+        pick = options[(si + 1) % len(options)]
+    return pick
+
+
+def camera_path(move, p1, t1, strength, side):
+    """Returns f(u) -> (camera, target) for u in 0..1, ending on the framing (p1, t1)."""
+    r = p1 - t1
+    flat = Vector((r.x, r.y, 0))
+    tangent = Vector((-flat.y, flat.x, 0)).normalized() if flat.length > 1e-4 else Vector((1, 0, 0))
+    s = strength
+    k = min(1.0, r.length / 2.5)   # slides, cranes and tilts shrink for close subjects (keeps them in frame)
+
+    def path(u):
+        e = smooth(u)
+        if move == "push_in":
+            return t1 + r * (1 + 0.6 * s * (1 - e)), t1
+        if move == "pull_out":
+            return t1 + r * (0.75 + 0.5 * s * e), t1
+        if move == "orbit":
+            return _orbit(p1, t1, side * (-38 * s * (1 - e) + 8 * s * e)), t1
+        if move == "pan":
+            return p1 + (t1 - p1) * 0.08 * e, t1 + tangent * (side * 1.6 * s * k * (1 - e))
+        if move == "tilt":
+            return t1 + r * (1 + 0.15 * (1 - e)), t1 + Vector((0, 0, -0.85 * s * k * (1 - e)))
+        if move == "crane_down":
+            return p1 + Vector((0, 0, 1.0 * s * k * (1 - e))), t1 + Vector((0, 0, -0.2 * s * k * (1 - e)))
+        if move == "crane_up":
+            return p1 + Vector((0, 0, -0.6 * s * k * (1 - e))), t1
+        if move == "truck":
+            return p1 + tangent * (side * 1.3 * s * k * (1 - e)), t1 + tangent * (side * 0.35 * s * k * (1 - e))
+        if move == "spin":
+            return _orbit(p1, t1, side * 55 * s * (1 - e)) + Vector((0, 0, 0.5 * s * k * (1 - e))), t1
+        if move == "follow":
+            return p1 + tangent * (side * 0.5 * s * k * (1 - e)), t1
+        return p1, t1   # static
+    return path
+
+
+def clamp_inside(c, L):
+    """Keep cameras inside an interior set (no shooting through walls or the ceiling)."""
+    if not L.ceiling:
+        return c
+    o = L.origin
+    x = min(max(c.x, o.x - W / 2 + 0.3), o.x + W / 2 - 0.3)
+    y = min(max(c.y, o.y - 4.0), o.y + D - 0.35)
+    z = min(max(c.z, 0.2), H - 0.18)
+    return Vector((x, y, z))
 
 
 # ----------------------------------------------------------------- render settings
@@ -1771,9 +1916,14 @@ def build(plan, assets_dir):
         if p.get("type") in ("painting", "clock") and slot == "wall":
             root.rotation_euler = (math.radians(0), 0, 0)
             root.location = (0, 0.02, -0.25 * SCALE_UP)
-        props[p["id"]] = dict(holder=holder, root=root, size=size, location=L.id, on=[])
+        props[p["id"]] = dict(holder=holder, root=root, size=size, location=L.id, on=[], label=p.get("label"))
     progress("blender", 25, "Props placed")
 
+    used_angles = {}
+    labels = []
+    labelled = set()
+    last_move = None
+    follow_targets = []
     # -- rigged characters (Mixamo) when the user supplied characters + animations
     char_specs = {c["id"]: c for c in plan.get("characters", [])}
     actors = {}
@@ -1825,7 +1975,12 @@ def build(plan, assets_dir):
 
         # focus point for the camera
         focus_id = shot.get("focus")
-        if focus_id in props:
+        normal = None
+        if focus_id in L.features and focus_id not in props and focus_id not in positions:
+            fpos, fsize, normal = L.features[focus_id]
+            focus = L.p(*fpos)
+            size = fsize
+        elif focus_id in props:
             focus = world_pos(props[focus_id]["holder"]) + Vector((0, 0, props[focus_id]["size"] * 0.35))
             size = props[focus_id]["size"]
         elif focus_id in positions:
@@ -1838,43 +1993,80 @@ def build(plan, assets_dir):
             focus = L.p(0, 4.0, 0.8)
             size = 2.0
         stype = shot.get("shot", "wide")
-        if stype in ("character", "medium", "portrait", "reveal", "face") and focus_id in props:
+        if stype in ("character", "medium", "portrait", "reveal", "face") and (focus_id in props or normal is not None):
             stype = "closeup"
         if stype in ("closeup", "closeup_prop", "clue", "insert") and focus_id not in props and focus_id in positions:
             stype = "character"
 
-        lens, p0, p1, t0, t1, dof = camera_moves(stype, focus, L.origin, size, ceiling=L.ceiling)
+        vkey = (stype, focus_id or "", L.id)
+        variant = used_angles.get(vkey, 0) + si
+        used_angles[vkey] = used_angles.get(vkey, 0) + 1
+        lens, p0, p1, t0, t1, dof = camera_moves(stype, focus, L.origin, size, ceiling=L.ceiling,
+                                                 variant=variant, normal=normal)
+        door_people = [a for a in appearances if (a.get("action") or "") in ("open_door", "lock_door", "knock")]
+        if normal is not None and door_people and "door" in L.features:
+            # someone at the door: film from the side so we see both the person and the door
+            dpos = L.p(*L.features["door"][0])
+            stand = Vector((dpos.x + 0.6 * normal.x, dpos.y + 0.6 * normal.y - 0.15, 0))
+            mid = (dpos + stand) / 2
+            tangent = Vector((-normal.y, normal.x, 0))
+            if tangent.y > 0:
+                tangent = -tangent
+            lens = 28
+            p0 = mid + normal * 2.3 + tangent * 1.5 + Vector((0, 0, 1.55 - mid.z))
+            p1 = mid + normal * 1.8 + tangent * 1.2 + Vector((0, 0, 1.5 - mid.z))
+            t0 = t1 = Vector((mid.x, mid.y, 1.15))
+            dof = (t1, 2.8)
         if stype in ("wide", "establishing") and positions:
             # aim the wide at the people in it, not the middle of the room
             cx = sum(v.x for v in positions.values()) / len(positions) - L.origin.x
             shift = Vector((cx * 0.8, 0, 0))
             p0, p1, t0, t1 = p0 + shift, p1 + shift, t0 + shift, t1 + shift
         cam, target = make_camera(f"CAM_{si + 1:02d}", lens)
-        # Ease-out push (quick start, gentle settle) plus a slow handheld drift.
-        shake = float(fx.get("handheld", 1.0)) * {"overhead": 0.3, "establishing": 0.5, "lineup": 0.5}.get(stype, 1.0)
+        # Camera move for this shot (push in, orbit, pan, tilt, crane, slide, follow...), eased in and out.
+        walking = [a["id"] for a in appearances
+                   if (a.get("action") or "") in ("walk", "enter", "run", "exit", "leave")
+                   and (a["id"] == focus_id or stype in ("wide", "establishing"))]
+        move = pick_move(stype, shot.get("move"), si + variant, last_move, bool(walking) and not door_people)
+        if normal is not None and door_people:
+            move = "truck"
+        last_move = move
+        strength = float(fx.get("camera_motion", 1.0))
+        side = (1, -1)[(si + variant) % 2]
+        path = camera_path(move, p1, t1, strength, side)
+        shake = float(fx.get("handheld", 0.0)) * {"overhead": 0.3, "establishing": 0.5, "lineup": 0.5}.get(stype, 1.0)
         dist = max(0.3, (p1 - t1).length)
-        amp = dist * 0.006 * shake
+        amp = 0.0 if stype in ("closeup", "closeup_prop", "clue", "insert", "overhead", "top") else dist * 0.0015 * shake
         rng = random.Random(f"{plan.get('title')}-{si}")
-        n = max(2, (f1 - f0) // 9)
+        n = max(3, (f1 - f0) // 6)
+        fe = empty(f"CAM_{si + 1:02d}_focus") if dof else None
+        first_c, first_t = path(0.0)
         for k in range(n + 1):
             u = k / n
-            e = 1 - (1 - u) ** 3
             fr = f0 + round(u * (f1 - f0))
-            jit = (lambda a: Vector((rng.uniform(-a, a), rng.uniform(-a, a), rng.uniform(-a, a)))) if 0 < k < n else (lambda a: Vector())
-            cam.location = p0.lerp(p1, e) + jit(amp * 0.35)
+            c, t = path(u)
+            if amp and 0 < k < n:
+                c = c + Vector((rng.uniform(-amp, amp), rng.uniform(-amp, amp), rng.uniform(-amp, amp))) * 0.35
+            cam.location = clamp_inside(c, L)
             cam.keyframe_insert("location", frame=fr)
-            target.location = t0.lerp(t1, e) + jit(amp)
+            target.location = t
             target.keyframe_insert("location", frame=fr)
+            if fe is not None:   # rack focus: start a little in front of the subject, pull onto it
+                near = first_t + (first_c - first_t) * 0.4
+                w = min(1.0, (fr - f0) / 14.0)
+                fe.location = near.lerp(t, smooth(w))
+                fe.keyframe_insert("location", frame=fr)
+        # whip-pan out of the shot just before the reveal
+        if si + 1 < len(shots) and shots[si + 1].get("shot") == "reveal" and f1 - f0 > 20:
+            c, t = path(1.0)
+            tangent = Vector((-(c - t).y, (c - t).x, 0)).normalized()
+            target.location = t + tangent * 3.5 * side
+            target.keyframe_insert("location", frame=f1)
+            target.location = t
+            target.keyframe_insert("location", frame=f1 - 6)
+        if walking:
+            follow_targets.append((target, walking[0], si))
         if dof:
-            # rack focus: start focused a little in front of the subject, pull onto it
-            fe = empty(f"CAM_{si + 1:02d}_focus")
-            near = t0 + (p0 - t0) * 0.4
-            fe.location = near
-            fe.keyframe_insert("location", frame=f0)
-            fe.location = t0.lerp(t1, 0.3)
-            fe.keyframe_insert("location", frame=min(f1, f0 + 16))
-            fe.location = t1
-            fe.keyframe_insert("location", frame=f1)
             cam.data.dof.use_dof = True
             cam.data.dof.focus_object = fe
             cam.data.dof.aperture_fstop = dof[1] * 0.85
@@ -1911,6 +2103,12 @@ def build(plan, assets_dir):
                 target_pos = world_pos(props[tgt]["holder"])
             elif tgt in positions and tgt != cid:
                 target_pos = positions[tgt]
+            act_name = (a.get("action") or "idle").lower()
+            if act_name in ("open_door", "lock_door", "knock") and "door" in L.features:
+                dpos = L.p(*L.features["door"][0])
+                place = Vector((dpos.x + 0.6 * L.features["door"][2].x, dpos.y + 0.6 * L.features["door"][2].y - 0.15, 0))
+                target_pos = dpos
+                positions[cid] = place
             if cid in actors:
                 ch = (L.p(L.chair[0], L.chair[1]).x, L.p(L.chair[0], L.chair[1]).y, L.chair[2]) if L.chair else None
                 actors[cid].animate((a.get("action") or "idle").lower(), f0, f1, place, p1, target_pos, ch, door)
@@ -1943,20 +2141,71 @@ def build(plan, assets_dir):
                     (L.p(L.chair[0], L.chair[1]).x, L.p(L.chair[0], L.chair[1]).y, L.chair[2]) if L.chair else None,
                     door)
             if cid in _as_list(shot.get("highlight")):
-                add_outline(mesh_children(rig.root), [(f0, f1)], 0.02)
+                add_outline([m for m in mesh_children(rig.root) if not m.name.startswith("head")], [(f0, f1)], 0.012)
             if shot.get("shot") == "lineup":
                 white = material("lineup_label", "#e8e4dc", 0.6, emission="#e8e4dc", strength=0.6)
                 text(f"label_{cid}_{si}", lineup_label(spec.get("name", cid)), place + Vector((0, 0.65, 2.3)),
                      size=0.16, mat=white)
+
+        # the door opens or shuts when someone opens / locks it in this shot
+        door_act = next((x["action"] for x in appearances if x.get("action") in ("open_door", "lock_door")), None)
+        if door_act and L.door_hinge:
+            h = L.door_hinge
+            t = f0 + int((f1 - f0) * 0.35)
+            open_rot, shut_rot = math.radians(-80), 0.0
+            a0, a1 = (shut_rot, open_rot) if door_act == "open_door" else (open_rot, shut_rot)
+            h.rotation_euler = (0, 0, a0)
+            h.keyframe_insert("rotation_euler", index=2, frame=f0)
+            h.keyframe_insert("rotation_euler", index=2, frame=t)
+            h.rotation_euler = (0, 0, a1)
+            h.keyframe_insert("rotation_euler", index=2, frame=t + 14)
+
+        # on-screen label: the first close look at a clue or part of the set, the clue again when it's
+        # highlighted, and each person the first time we see them up close
+        lab = None
+        if stype in ("closeup", "overhead", "clue", "insert"):
+            if focus_id in props:
+                first = focus_id not in labelled
+                if first or focus_id in _as_list(shot.get("highlight")):
+                    lab = dict(obj=props[focus_id]["holder"], offset=Vector((0, 0, props[focus_id]["size"] * 0.12)),
+                               text=props[focus_id].get("label") or focus_id.replace("_", " "))
+            elif normal is not None and focus_id not in labelled and not door_people:
+                lab = dict(obj=None, point=focus, offset=Vector(), text=focus_id.replace("_", " "))
+        elif stype in ("character", "medium", "portrait", "low") and focus_id in positions and focus_id not in labelled:
+            spec = char_specs.get(focus_id, {})
+            obj = actors[focus_id].root if focus_id in actors else bpy.data.objects.get(f"CHR_{focus_id}_{si}")
+            if obj is not None:
+                lab = dict(obj=obj, offset=Vector((0, 0, float(spec.get("height", 1.75)) * 0.55)),
+                           text=re.sub(r"^(the)\s+", "", spec.get("name", focus_id), flags=re.I))
+        if lab:
+            labelled.add(focus_id)
+            lab.update(shot=si, cam=cam, f0=f0, f1=f1)
+            labels.append(lab)
 
         for h in _as_list(shot.get("highlight")):
             if h in props:
                 props[h]["on"].append((f0, f1))
         progress("blender", 25 + 55 * (si + 1) / len(shots), f"Shot {si + 1} of {len(shots)} set up")
 
-    for act in actors.values():
-        if act.highlights:
-            add_outline(mesh_children(act.root), act.highlights, 0.012)
+    # "follow" shots: the camera's aim tracks the walking person
+    for target, cid, si in follow_targets:
+        obj = actors[cid].root if cid in actors else bpy.data.objects.get(f"CHR_{cid}_{si}")
+        if obj is None:
+            continue
+        h = float(char_specs.get(cid, {}).get("height", 1.75))
+        for fc_path in ("location",):
+            target.animation_data_clear()
+        target.location = (0, 0, h * 0.7)
+        c = target.constraints.new("COPY_LOCATION")
+        c.target = obj
+        c.use_offset = True
+        cam = bpy.data.objects.get(f"CAM_{si + 1:02d}")
+        if cam is not None and cam.data.dof.use_dof:
+            cam.data.dof.focus_object = target
+    scene["_labels"] = 0
+    build.labels = labels
+    # Real characters get no outline (it traces eyes and nose on a real face); the reveal's red rim
+    # light and red tint mark the culprit instead.
 
     # numbered evidence markers, shown only when the camera studies that prop
     marker_n = 0
@@ -2022,6 +2271,28 @@ def lineup_label(name):
     return "\n".join(lines[:2])
 
 
+def export_labels(scene, labels, path):
+    """Where each labelled thing sits on screen (0..1, y up) at the start and end of its shot."""
+    from bpy_extras.object_utils import world_to_camera_view
+    out = []
+    for lb in labels:
+        pts = []
+        span = max(1, lb["f1"] - lb["f0"] - 6)
+        for fr in [lb["f0"] + 6 + round(span * i / 4) for i in range(5)]:
+            scene.frame_set(fr)
+            if lb.get("obj") is not None:
+                p = lb["obj"].matrix_world.translation + lb["offset"]
+            else:
+                p = lb["point"]
+            v = world_to_camera_view(scene, lb["cam"], p)
+            pts.append([round(v.x, 4), round(v.y, 4)])
+        if v.z > 0:
+            out.append({"shot": lb["shot"], "text": lb["text"], "p0": pts[0], "p1": pts[-1], "pts": pts})
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(out, f, indent=1)
+    scene.frame_set(1)
+
+
 def _as_list(v):
     if v is None:
         return []
@@ -2065,6 +2336,11 @@ def main():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = build(plan, args.assets)
     engine = configure_render(scene, plan, args.mode, args.engine)
+    try:
+        export_labels(scene, getattr(build, "labels", []), os.path.join(os.path.dirname(os.path.abspath(args.plan)),
+                                                                        "labels.json"))
+    except Exception as e:
+        warn(f"Labels skipped: {e}")
     if args.build_only:
         save_project(scene, args)
         return

@@ -68,10 +68,12 @@ function defaultSettings() {
     storyFog: true,
     storyGlow: true,
     storyMotionBlur: true,
-    storyHandheld: true,
+    storyHandheld: false,
     storyGrade: true,
     storySfx: true,
     storyReveal: true,
+    storyLabels: true,
+    storyCameraMotion: 'normal',
   };
 }
 
