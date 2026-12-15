@@ -43,7 +43,17 @@ PROP_TYPES = ["key", "keycard", "phone", "letter", "receipt", "photo", "glass", 
 PROP_PLACES = ["table", "floor", "wall", "shelf", "pedestal", "counter"]
 SHOT_TYPES = ["establishing", "wide", "closeup", "character", "reveal", "overhead", "dolly", "lineup", "low"]
 ACTIONS = ["idle", "nervous", "walk", "run", "point", "look", "talk", "sit", "turn", "fall", "lying",
-           "crouch", "hands_up", "drink"]
+           "crouch", "hands_up", "drink", "open_door", "lock_door", "knock"]
+# Parts of each set the camera can focus on (in addition to props and characters).
+FEATURES = {
+    "apartment": ["door", "window", "sofa", "table", "lamp"],
+    "office": ["door", "desk", "window", "cabinet", "lamp"],
+    "museum": ["door", "pedestal", "painting", "bench"],
+    "alley": ["dumpster", "streetlamp", "puddle"],
+    "study": ["door", "bookshelf", "fireplace", "desk", "armchair", "lamp"],
+    "vault": ["door", "vault_door", "table"],
+    "kitchen": ["door", "fridge", "counter", "table"],
+}
 MAX_WORDS_PER_SHOT = 9   # longer lines are split into several shots so the picture keeps changing
 PLACES = ["left", "center", "right", "back", "front", "door", "back_left", "back_right"]
 ACCESSORIES = ["none", "hat", "cap", "glasses", "mask", "hair", "long_hair", "tie", "apron"]
@@ -304,10 +314,13 @@ THE BUILDING BLOCKS (use only these exact words)
   character (medium shot of one person), reveal (slow push-in on one person, red rim light),
   overhead (top-down on a prop or person), dolly (sideways track), lineup (suspects against a height wall,
   their names shown), low (low angle on a person)
+- Set features the camera can focus on (use as "focus"):
+{chr(10).join(f"  {k}: {', '.join(v)}" for k, v in FEATURES.items())}
 - Character actions: {", ".join(ACTIONS)}
   walk = enters from the door to their place; run = leaves through the door; turn = starts with their back to
   us and turns around; lying = lies on the floor (a victim); fall = collapses during the shot; drink = drinks
-  from a glass; point/look/talk aim at "target"
+  from a glass; open_door / lock_door / knock = the character goes to the door and the door swings open or
+  shut; point/look/talk aim at "target"
 - Character places: {", ".join(PLACES)}, or the id of a prop in that location (they stand next to it)
 - Character look: color and pants from [{", ".join(COLORS)}], skin from [{", ".join(SKINS)}],
   accessory from [{", ".join(ACCESSORIES)}], build slim/average/broad, height 1.55–1.95.
@@ -323,8 +336,11 @@ RULES
    punchy sentences, written to be heard. Vary shot types; don't use the same shot type twice in a row.
 3. Shot 1 is the hook: a closeup or character shot (never a wide), and the first sentence must make people
    stop scrolling.
-3b. SHOW what the narration says: if someone drinks, collapses, walks in, points or runs, that shot uses that
-   action. Never narrate an event while the characters just stand there.
+3b. SHOW exactly what each line says. If the line mentions an object or a place (a door, a window, a key,
+   a ribbon), that shot's "focus" is that thing. If it describes an action (locks the door, drinks,
+   collapses, walks in, runs), that shot uses that action. Never show a lamp while talking about a door.
+3c. Don't repeat yourself: never use the same shot type on the same focus twice in a row, and show each
+   prop up close at most twice (plant it once, return to it once in the flashback).
 4. Introduce the suspects early (a lineup shot works well).
 5. PLANT the key clue in an early closeup WITHOUT highlight, so it's there but easy to miss.
 6. Near the end, return to that clue: same prop, "highlight": its id, "flashback": true.
@@ -332,7 +348,9 @@ RULES
 8. End with a short, satisfying final line.
 9. "text" is optional big on-screen text, max 4 words (like "2:14 AM" or "3 SUSPECTS"). Use it 1–3 times.
 10. Fictional only; no real people, places or brands. Violence implied only, no gore.
-11. Every prop used in a shot must be listed in "props" with its location. Every character in a shot must be in "characters".
+11. Give every prop a short "label" (1–3 words, e.g. "Red ribbon", "Spare key"): it is shown on screen
+    next to the object in close-ups.
+12. Every prop used in a shot must be listed in "props" with its location. Every character in a shot must be in "characters".
 
 Reply with ONLY this JSON in one code block:
 {{
@@ -347,7 +365,7 @@ Reply with ONLY this JSON in one code block:
     "pants": "charcoal", "skin": "medium", "accessory": "cap", "build": "broad", "height": 1.85}}
  ],
  "locations": [{{"id": "gallery", "type": "museum", "mood": "alarm"}}],
- "props": [{{"id": "keycard", "type": "keycard", "location": "gallery", "place": "table"}}],
+ "props": [{{"id": "keycard", "type": "keycard", "label": "Spare keycard", "location": "gallery", "place": "table"}}],
  "shots": [
   {{"shot": "establishing", "location": "gallery", "narration": "At 2:14 a.m., the alarm went silent.", "text": "2:14 AM"}},
   {{"shot": "closeup", "location": "gallery", "focus": "keycard", "narration": "..."}},
@@ -448,7 +466,8 @@ def normalize_script(data):
             warnings.append(f"Prop type '{ptype}' has no built-in model: it shows as an evidence box unless you "
                             f"add props/{pid}.glb to your assets folder.")
         lid = slug(p.get("location")) if slug(p.get("location")) in loc_ids else locs[0]["id"]
-        props.append({"id": pid, "type": ptype, "location": lid,
+        label = re.sub(r"\s+", " ", str(p.get("label") or ptype.replace("_", " "))).strip()[:24]
+        props.append({"id": pid, "type": ptype, "location": lid, "label": label,
                       "place": pick(p.get("place"), PROP_PLACES, "table"), "asset": p.get("asset")})
     prop_ids = {p["id"] for p in props}
 
@@ -485,12 +504,20 @@ def normalize_script(data):
                                    if p not in used), a["place"])
             used.add(a["place"])
         focus = slug(s.get("focus")) if s.get("focus") else None
-        if focus and focus not in prop_ids | char_ids:
+        loc_type = next((l["type"] for l in locs if l["id"] == lid), "apartment")
+        if focus and focus not in prop_ids | char_ids and focus not in FEATURES.get(loc_type, []):
             focus = None
+        if not focus and any(a["action"] in ("open_door", "lock_door", "knock") for a in apps) \
+                and "door" in FEATURES.get(loc_type, []):
+            focus = "door"
+        stype = pick(s.get("shot"), SHOT_TYPES, "wide")
         highlight = s.get("highlight")
         highlight = [slug(h) for h in (highlight if isinstance(highlight, list) else [highlight]) if h]
-        highlight = [h for h in highlight if h in prop_ids | char_ids]
-        stype = pick(s.get("shot"), SHOT_TYPES, "wide")
+        # Highlights only where they make sense: a clue when the camera is on it (or in the flashback),
+        # a person only in the reveal.
+        highlight = [h for h in highlight
+                     if (h in prop_ids and (h == focus or s.get("flashback")))
+                     or (h in char_ids and stype == "reveal")]
         if stype == "closeup" and not focus:
             stype = "wide"
         narration = re.sub(r"\s+", " ", str(s.get("narration") or "")).strip()
@@ -539,7 +566,10 @@ def guess_age(c):
 
 def _chunks(text, limit=MAX_WORDS_PER_SHOT):
     """Split narration into pieces of about `limit` words, at sentence ends, then commas, then the middle."""
-    sentences = [x.strip() for x in re.split(r"(?<=[.!?])\s+", text) if x.strip()]
+    # split at sentence ends, but not after Mr. / Mrs. / Dr. / St. / a.m. and similar
+    sentences = [x.strip() for x in re.split(
+        r"(?<!\bMr\.)(?<!\bMrs\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bSt\.)(?<!\bJr\.)(?<!\bSr\.)(?<!\bvs\.)"
+        r"(?<!\b[ap]\.m\.)(?<!\bNo\.)(?<=[.!?])\s+", text) if x.strip()]
     pieces = []
     for sen in sentences:
         words = sen.split()
@@ -564,9 +594,11 @@ def _chunks(text, limit=MAX_WORDS_PER_SHOT):
             out.append(" ".join(w[:cut]))
             w = w[cut:]
         out.append(" ".join(w))
-    merged = []   # glue tiny leftovers (1-2 words) to the piece before
+    merged = []   # glue tiny leftovers (1-2 words) to the piece before (or after, at the start)
     for p in out:
         if merged and len(p.split()) <= 2 and len((merged[-1] + " " + p).split()) <= limit + 3:
+            merged[-1] += " " + p
+        elif merged and len(merged[-1].split()) <= 2:
             merged[-1] += " " + p
         else:
             merged.append(p)
@@ -1093,6 +1125,56 @@ def build_sfx(timed, total, script, path):
 
 # ================================================================= captions + final video
 
+def fit_title(text, width=940, max_size=190, max_lines=3):
+    """Wrap and size a title so it always fits inside the 1080 px frame."""
+    words, lines, cur = text.split(), [], ""
+    limit = 12
+    for w in words:
+        if cur and len(cur) + 1 + len(w) > limit:
+            lines.append(cur)
+            cur = w
+        else:
+            cur = (cur + " " + w).strip()
+    if cur:
+        lines.append(cur)
+    lines = lines[:max_lines]
+    longest = max((len(l) for l in lines), default=1)
+    size = int(min(max_size, width / (0.66 * longest)))
+    return "\\N".join(lines), size
+
+
+def label_lines(labels, timed):
+    """Callout tags next to the object the camera is studying: a ring on the object, a line, a tag."""
+    out = []
+    for lb in labels:
+        s = timed[lb["shot"]]
+        a = s["start"] + 0.25
+        b = s["start"] + s["duration"] - 0.1
+        if b - a < 0.6:
+            continue
+        (x0, y0), (x1, y1) = lb["p0"], lb["p1"]
+        if not (0.08 < x1 < 0.92 and 0.1 < y1 < 0.9):
+            continue
+        X0, Y0, X1, Y1 = x0 * W, (1 - y0) * H, x1 * W, (1 - y1) * H
+        up = Y1 > H * 0.42            # tag above the object if it sits low, below if it sits high
+        dy = -230 if up else 230
+        tx = min(max(X1, 260), W - 260)
+        text = lb["text"].upper().replace("{", "(").replace("}", ")")
+        mv = f"\\move({X0:.0f},{Y0:.0f},{X1:.0f},{Y1:.0f})"
+        out.append(f"Dialogue: 3,{ass_time(a)},{ass_time(b)},LabelDot,,0,0,0,,"
+                   f"{{{mv}\\fad(150,150)\\p1}}m -22 0 b -22 -29 22 -29 22 0 b 22 29 -22 29 -22 0 "
+                   f"m -14 0 b -14 18 14 18 14 0 b 14 -18 -14 -18 -14 0{{\\p0}}")
+        lx, ly = tx - X1, dy + (40 if up else -40)
+        length = max(1.0, (lx ** 2 + ly ** 2) ** 0.5)
+        nx, ny = -ly / length * 3, lx / length * 3
+        out.append(f"Dialogue: 3,{ass_time(a)},{ass_time(b)},LabelDot,,0,0,0,,"
+                   f"{{{mv}\\fad(150,150)\\p1}}m {nx:.0f} {ny:.0f} l {lx + nx:.0f} {ly + ny:.0f} "
+                   f"l {lx - nx:.0f} {ly - ny:.0f} l {-nx:.0f} {-ny:.0f}{{\\p0}}")
+        out.append(f"Dialogue: 4,{ass_time(a)},{ass_time(b)},Label,,0,0,0,,"
+                   f"{{\\move({tx - X1 + X0:.0f},{Y0 + dy:.0f},{tx:.0f},{Y1 + dy:.0f})\\fad(150,150)}}{text}")
+    return out
+
+
 def story_ass(words, timed, settings):
     cap = dict(settings)
     cap.setdefault("marginV", 520)
@@ -1100,6 +1182,10 @@ def story_ass(words, timed, settings):
     title_font = settings.get("storyTitleFont") or "Georgia"
     styles = (f"Style: Title,{title_font},104,&H00F2EDE3,&H00F2EDE3,&H00000000,&H64000000,-1,0,0,0,100,100,2,0,1,"
               f"5,2,8,80,80,300,1\n"
+              f"Style: Label,Arial Black,66,&H00FFFFFF,&H00FFFFFF,&H00101010,&HB4101010,-1,0,0,0,100,100,2,0,3,"
+              f"14,0,5,40,40,0,1\n"
+              f"Style: LabelDot,Arial,20,&H002A2AF0,&H002A2AF0,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,"
+              f"0,0,7,0,0,0,1\n"
               f"Style: Reveal,{title_font},230,&H002A2AF0,&H002A2AF0,&H00000000,&H96000000,-1,0,0,0,100,100,4,0,1,"
               f"9,5,8,60,60,330,1\n")
     if "Style: Title" not in ass:
@@ -1108,8 +1194,9 @@ def story_ass(words, timed, settings):
     rv = settings.get("_reveal")
     if rv:
         a, b, name = rv
+        text, size = fit_title(name.upper())
         lines.append(f"Dialogue: 2,{ass_time(a + 0.35)},{ass_time(b)},Reveal,,0,0,0,,"
-                     f"{{\\fad(120,200)\\fscx130\\fscy130\\t(0,250,\\fscx100\\fscy100)}}{name.upper()}")
+                     f"{{\\fs{size}\\fad(120,200)\\fscx118\\fscy118\\t(0,250,\\fscx100\\fscy100)}}{text}")
     for s in timed:
         if s.get("text"):
             a, b = s["start"] + 0.1, s["start"] + s["duration"] - 0.1
@@ -1374,6 +1461,14 @@ def finish_video(state, work, frames_dir, folder, settings, assets_dir):
     out_path = unique_path(folder, safe_name(script["title"]), ".mp4")
     music = choose_music(assets_dir, script) if settings.get("storyMusic", True) else None
     extra = {"_locations": script["locations"], "_reveal": state.get("reveal") if settings.get("storyReveal", True) else None}
+    lab_path = os.path.join(os.path.dirname(state["plan"]), "labels.json")
+    if settings.get("storyLabels", True) and state.get("ass") and os.path.exists(lab_path):
+        with open(lab_path, encoding="utf-8") as f:
+            labels = json.load(f)
+        extra_lines = label_lines(labels, timed)
+        if extra_lines:
+            with open(os.path.join(work, state["ass"]), "a", encoding="utf-8") as f:
+                f.write("\n".join(extra_lines) + "\n")
     if settings.get("storySfx", True):
         progress("finish", None, "Adding sound effects")
         extra["_sfx"] = build_sfx(timed, total, script, os.path.join(work, "sfx.wav"))

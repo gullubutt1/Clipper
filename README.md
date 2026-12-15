@@ -54,6 +54,13 @@ Change what you like, but keep the frame count: the app always renders frames 1 
 
 **Pacing and sound (v0.6).** Long lines are split into several 2–3 second shots with different cameras, and the first shot is a close-up hook. Every video gets generated sound effects (whooshes on cuts, a camera click on clues, a heartbeat and riser before the reveal, and a bass hit on it), loudness matched to YouTube (−14 LUFS), and a reveal with a white flash, red tint and the culprit's name. Clue close-ups show numbered evidence markers. Interiors have a ceiling, and the cameras are framed for vertical video.
 
+**Story accuracy and clarity (v0.7).**
+- **Set features.** The camera can focus on parts of the set, not only props: `door`, `window`, `sofa`, `table`, `lamp`, `desk`, `bookshelf`, `fireplace` and more. Doors are hinged, and the actions `open_door`, `lock_door` and `knock` send a character to the door, which swings open or shut on screen.
+- **Different angles.** Each time a subject comes back, it's filmed from a different side, angle, height and lens. The camera is steady by default; "Slight camera drift" is optional.
+- **Highlights where they belong.** A clue glows only while the camera is on it (or in the flashback), and the culprit only in the reveal. Real characters get a red rim light instead of an outline, so faces stay clean.
+- **On-screen labels.** The first close-up of a clue, a part of the set or a person gets a tag that points at it ("SPARE KEY", "MRS. HALE"). Props take their label from the script.
+- **Readable reveal.** The culprit's name wraps and resizes to always fit the screen.
+
 **You need:** Blender 4.2 or newer (5.x recommended) installed normally. The app finds it in `C:\Program Files\Blender Foundation`, or you can choose `blender.exe` yourself. An NVIDIA GPU makes rendering much faster.
 
 **Your own models and music (optional).** Press **Open** next to *Your 3D models and music*:
