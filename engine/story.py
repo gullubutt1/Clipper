@@ -859,6 +859,9 @@ ANIM_SYNONYMS = [
 
 def anim_key(stem):
     """Which animation a file is, from its name: exact names first, then Mixamo's own wording."""
+    m = re.match(r"\s*([a-z_]+)\s+-\s+", stem.lower())   # "open_door - Opening" (saved by the Mixamo panel)
+    if m and m.group(1) in ANIM_FILES:
+        return m.group(1)
     n = re.sub(r"[_\-]+", " ", stem.lower()).strip()
     n = re.sub(r"\s*\(\d+\)$", "", n)          # "Walking (1)"
     exact = n.replace(" ", "_")
@@ -878,7 +881,10 @@ def find_animations(assets_dir):
     found = {}
     if assets_dir and os.path.isdir(d):
         files = sorted(f for f in os.listdir(d) if os.path.splitext(f)[1].lower() == ".fbx")
-        files.sort(key=lambda f: 0 if os.path.splitext(f)[0].lower().replace(" ", "_") in ANIM_FILES else 1)
+        def rank(f):
+            stem = os.path.splitext(f)[0].lower()
+            return 0 if stem.replace(" ", "_") in ANIM_FILES or re.match(r"[a-z_]+ - ", stem) else 1
+        files.sort(key=rank)
         for f in files:
             key = anim_key(os.path.splitext(f)[0])
             if key and key not in found:
@@ -1097,12 +1103,17 @@ def asset_report(script, assets_dir):
         for k, act in need.items():
             got = next((x for x in ACTION_ANIMS.get(act, []) if x in anims), "idle")
             notes.append(f"No '{k}' animation: '{act}' plays {got} instead. Add a Mixamo '{MIXAMO_NAMES.get(k, k)}'.")
+        missing_anims = list(need)
+    else:
+        missing_anims = []
+    if script["characters"] and "idle" not in anims:
+        missing_anims = ["idle"] + [k for k in missing_anims if k != "idle"]
     for p in script["props"]:
         keys = {p["id"], p["type"], str(p.get("asset") or "").lower()}
         hit = next((n for n in have["props"] if n.lower() in keys), None)
         (found if hit else missing).append(f"prop '{p['id']}'" + (f" -> {hit}" if hit else f" (built-in {p['type']})"))
     return {"found": found, "builtin": missing, "music": have["music"], "notes": notes,
-            "animations": sorted(anims)}
+            "animations": sorted(anims), "missing_anims": missing_anims}
 
 
 # ================================================================= voice (Kokoro, local)

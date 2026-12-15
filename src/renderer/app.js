@@ -468,10 +468,22 @@ $('#checkScript').addEventListener('click', async () => {
     <ol>${res.script.shots.map((s) => `<li><span>${esc(s.shot)}</span>${esc(s.narration || '(no narration)')}${
       (s.characters || []).length ? `<em class="acts">${s.characters.map((c) => esc(`${nameOf(res.script, c.id)}: ${c.action.replace('_', ' ')}`)).join(' · ')}</em>` : ''}</li>`).join('')}</ol>
     ${(a.notes || []).map((n) => `<div class="warn">⚠ ${esc(n)}</div>`).join('')}
+    ${(a.missing_anims || []).length ? `<button class="ghost small-btn mx-fix" id="mxMissing">Get ${a.missing_anims.length === 1 ? 'this animation' : `these ${a.missing_anims.length} animations`} from Mixamo</button>` : ''}
     <div class="assets">Cast: ${a.found.length ? esc(a.found.join(', ')) : 'mannequins only'}<br/>
     Built from shapes: ${esc(a.builtin.join(', ') || 'nothing')}<br/>
     Music: ${settings.storyMusic ? (a.music.length ? esc(a.music.join(', ')) : 'none in your music folder') : 'off'}</div>`;
   $('#scriptReport').classList.remove('hidden');
+  $('#mxMissing')?.addEventListener('click', async (e) => {
+    const st = await window.api.mixamo.status();
+    if (!st.ok || !st.connected) {
+      const c = await window.api.mixamo.connect();
+      if (!c.ok || !c.connected) return;
+      mxShow(c);
+    }
+    e.target.disabled = true;
+    await mxPack(a.missing_anims);
+    e.target.textContent = 'Done: check the script again to see the new animations';
+  });
   $('#makeRow').classList.remove('hidden');
   $('#projectRow').classList.remove('hidden');
 });
@@ -529,3 +541,91 @@ async function queueBatch(mode) {
 }
 $('#batchMake').addEventListener('click', () => queueBatch(settings.storyQuality || 'final'));
 $('#batchPreview').addEventListener('click', () => queueBatch('preview'));
+
+
+// ------------------------------------------------------------------ Mixamo
+
+const MX_USES = [
+  ['', 'Use for: by its name'], ['idle', 'Standing'], ['walk', 'Walking in'], ['run', 'Running out'],
+  ['sneak', 'Sneaking'], ['talk', 'Talking'], ['point', 'Pointing'], ['sit', 'Sitting'], ['drink', 'Drinking'],
+  ['collapse', 'Collapsing / lying dead'], ['nervous', 'Nervous'], ['look', 'Looking around'],
+  ['hands_up', 'Hands up'], ['turn', 'Turning round'], ['open_door', 'Door (open / lock)'], ['knock', 'Knocking'],
+  ['pickup', 'Picking up'], ['phone', 'Phone call'], ['type', 'Typing'], ['cry', 'Crying'], ['angry', 'Angry'],
+  ['think', 'Thinking'],
+];
+const mx = { query: '', page: 1, pages: 1 };
+
+function mxShow(st) {
+  const on = !!(st && st.connected);
+  $('#mxStatus').textContent = on
+    ? `Connected${st.character ? ` · animations are made for ${st.character}` : ''}${st.error ? ` · ${st.error}` : ''}`
+    : 'Not connected. Sign in with your free Adobe account; Reel Studio never sees your password.';
+  $('#mxConnect').classList.toggle('hidden', on);
+  $('#mxSignOut').classList.toggle('hidden', !on);
+  $('#mxTools').classList.toggle('hidden', !on);
+}
+
+async function mxStatus() {
+  const r = await window.api.mixamo.status();
+  mxShow(r.ok ? r : { connected: false });
+}
+
+$('#mxConnect').addEventListener('click', async () => {
+  $('#mxStatus').textContent = 'Sign in to Mixamo in the window that opened. It closes by itself when you are in.';
+  const r = await window.api.mixamo.connect();
+  if (r.ok) mxShow(r); else $('#mxStatus').textContent = r.error;
+});
+$('#mxSignOut').addEventListener('click', async () => {
+  await window.api.mixamo.signOut();
+  mxShow({ connected: false });
+  $('#mxResults').innerHTML = '';
+});
+
+async function mxPack(keys) {
+  $('#mxProgress').textContent = 'Starting…';
+  const r = await window.api.mixamo.getPack(keys || null);
+  if (!r.ok) { $('#mxProgress').textContent = r.error; mxStatus(); return; }
+  const parts = [`${r.saved.length} downloaded`];
+  if (r.skipped) parts.push(`${r.skipped} already there`);
+  if (r.failed.length) parts.push(`failed: ${r.failed.map((f) => `${f.key} (${f.error})`).join('; ')}`);
+  $('#mxProgress').textContent = `Done: ${parts.join(', ')}.`;
+}
+$('#mxPack').addEventListener('click', () => mxPack(null));
+
+async function mxSearch(page) {
+  const q = $('#mxQuery').value.trim();
+  if (!q) return;
+  mx.query = q;
+  mx.page = page || 1;
+  if (mx.page === 1) $('#mxResults').innerHTML = '<div class="muted small">Searching…</div>';
+  const r = await window.api.mixamo.search(q, mx.page);
+  if (!r.ok) { $('#mxResults').innerHTML = `<div class="warn">${esc(r.error)}</div>`; mxStatus(); return; }
+  mx.pages = r.pages || 1;
+  if (mx.page === 1) $('#mxResults').innerHTML = '';
+  if (!r.results.length && mx.page === 1) $('#mxResults').innerHTML = '<div class="muted small">Nothing found.</div>';
+  for (const item of r.results) {
+    const el = document.createElement('div');
+    el.className = 'mx-item';
+    el.innerHTML = `${item.thumb ? `<img src="${esc(item.thumb)}" alt="" loading="lazy"/>` : ''}
+      <b>${esc(item.name)}</b><span class="desc">${esc(item.description)}</span>
+      <select>${MX_USES.map(([v, t]) => `<option value="${v}">${esc(t)}</option>`).join('')}</select>
+      <button class="ghost">Add to my animations</button>`;
+    el.querySelector('img')?.addEventListener('mouseenter', (e) => { if (item.thumbAnimated) e.target.src = item.thumbAnimated; });
+    el.querySelector('button').addEventListener('click', async (e) => {
+      const b = e.target;
+      b.disabled = true;
+      b.textContent = 'Downloading…';
+      const res = await window.api.mixamo.getOne({ id: item.id, name: item.name }, el.querySelector('select').value);
+      b.textContent = res.ok ? 'Added ✓' : 'Try again';
+      b.disabled = res.ok;
+      if (!res.ok) $('#mxProgress').textContent = res.error;
+    });
+    $('#mxResults').appendChild(el);
+  }
+  $('#mxMore').classList.toggle('hidden', mx.page >= mx.pages);
+}
+$('#mxSearch').addEventListener('click', () => mxSearch(1));
+$('#mxQuery').addEventListener('keydown', (e) => { if (e.key === 'Enter') mxSearch(1); });
+$('#mxNext').addEventListener('click', () => mxSearch(mx.page + 1));
+window.api.mixamo.onProgress((p) => { $('#mxProgress').textContent = p.message || ''; });
+mxStatus();

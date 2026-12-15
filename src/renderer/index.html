@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data: https:" />
   <title>Reel Studio</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -195,6 +195,29 @@
           <div class="row hidden" id="projectRow">
             <button id="makeProject" class="ghost">Make Blender project (edit it first, then render)</button>
           </div>
+        </div>
+
+        <div class="card mixamo">
+          <div class="label">Mixamo animations <span class="muted">· downloaded straight into your animations folder</span></div>
+          <div class="folder-row">
+            <span id="mxStatus" class="muted small">Checking…</span>
+            <button id="mxConnect" class="ghost small-btn">Connect Mixamo</button>
+            <button id="mxSignOut" class="ghost small-btn hidden">Sign out</button>
+          </div>
+          <div id="mxTools" class="hidden">
+            <div class="row tight">
+              <button id="mxPack" class="gold small-btn">Get the starter set (21 animations)</button>
+              <span class="muted small">Skips ones you already have.</span>
+            </div>
+            <div class="row tight">
+              <input id="mxQuery" type="text" placeholder="Search Mixamo, e.g. slap, hiding, shocked…" />
+              <button id="mxSearch" class="ghost small-btn">Search</button>
+            </div>
+            <div class="muted small">Set "Use for" to the action it should play. Left on "by its name", it's only used when the name matches one (Walking, Talking On Phone…).</div>
+            <div id="mxResults" class="mx-results"></div>
+            <div id="mxMore" class="row tight hidden"><button id="mxNext" class="ghost small-btn">More results</button></div>
+          </div>
+          <div id="mxProgress" class="muted small"></div>
         </div>
 
         <div class="card settings">

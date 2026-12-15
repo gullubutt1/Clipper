@@ -6,6 +6,7 @@ const { app, BrowserWindow, ipcMain, dialog, shell, net, clipboard, powerSaveBlo
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
+const mixamo = require('./mixamo');
 
 const ENGINE_VERSION = 3; // bump when the package list changes, to re-run setup
 const PYTHON_VERSION = '3.11';
@@ -698,6 +699,31 @@ ipcMain.handle('assets:open', () => {
   for (const sub of ['characters', 'animations', 'props', 'music', 'sets']) fs.mkdirSync(path.join(dir, sub), { recursive: true });
   return shell.openPath(dir);
 });
+// ------------------------------------------------------------------ Mixamo
+
+const animDir = () => {
+  const dir = path.join(loadSettings().assetsDir, 'animations');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+};
+const wrap = (fn) => async (...a) => {
+  try { return { ok: true, ...(await fn(...a)) }; } catch (e) { return { ok: false, error: e.message }; }
+};
+let mixamoBusy = false;
+const busyWrap = (fn) => wrap(async (...a) => {
+  if (mixamoBusy) throw new Error('Mixamo is already downloading. Wait for it to finish.');
+  mixamoBusy = true;
+  try { return await fn(...a); } finally { mixamoBusy = false; }
+});
+ipcMain.handle('mixamo:status', wrap(() => mixamo.status()));
+ipcMain.handle('mixamo:connect', wrap(() => mixamo.connect(win)));
+ipcMain.handle('mixamo:signOut', wrap(() => mixamo.signOut()));
+ipcMain.handle('mixamo:search', wrap((_e, q, page) => mixamo.search(q, page)));
+ipcMain.handle('mixamo:getPack', busyWrap((_e, keys) =>
+  mixamo.getPack(keys && keys.length ? keys : null, animDir(), (p) => send('mixamo:progress', p))));
+ipcMain.handle('mixamo:getOne', busyWrap((_e, product, useFor) =>
+  mixamo.getOne(product, useFor, animDir(), (p) => send('mixamo:progress', p))));
+
 ipcMain.handle('assets:choose', async () => {
   const r = await dialog.showOpenDialog(win, {
     title: 'Folder with your 3D models and music',
