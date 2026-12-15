@@ -23,6 +23,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import time
 
@@ -422,8 +423,11 @@ def import_asset(path, name, target_size, axis="max"):
 # ----------------------------------------------------------------- outline (clue highlight)
 
 def add_outline(obj_list, shots_on, thickness=0.018):
-    """Red glowing outline (inverted hull) that only shows during the given frame ranges."""
+    """Red glowing outline (inverted hull) that only shows during the given frame ranges.
+    The modifier is switched on/off (a stepped key, never blended) and sized in world units,
+    so it also works on imported rigs that are scaled down 100x."""
     omat = outline_material()
+    bpy.context.view_layer.update()
     for o in obj_list:
         if o.type not in ("MESH", "FONT"):
             continue
@@ -438,14 +442,18 @@ def add_outline(obj_list, shots_on, thickness=0.018):
             mod.use_rim = False
         except Exception:
             pass
-        path = 'modifiers["Outline"].thickness'
-        mod.thickness = 0.0
-        key(o, path, 1, constant=True)
-        for (a, b) in shots_on:
-            mod.thickness = thickness
-            key(o, path, a, constant=True)
-            mod.thickness = 0.0
-            key(o, path, b + 1, constant=True)
+        sc = o.matrix_world.to_scale()
+        world = max(1e-6, (abs(sc.x) + abs(sc.y) + abs(sc.z)) / 3)
+        mod.thickness = thickness / world
+        for attr in ("show_render", "show_viewport"):
+            path = f'modifiers["Outline"].{attr}'
+            setattr(mod, attr, False)
+            o.keyframe_insert(data_path=path, frame=1)
+            for (a, b) in shots_on:
+                setattr(mod, attr, True)
+                o.keyframe_insert(data_path=path, frame=a)
+                setattr(mod, attr, False)
+                o.keyframe_insert(data_path=path, frame=b + 1)
 
 
 def mesh_children(root):
@@ -473,10 +481,10 @@ PALETTES = {
 }
 LOCATION_TYPES = list(PALETTES)
 
-PLACES = {
-    "left": (-1.8, 3.2), "center": (0.0, 3.6), "right": (1.8, 3.2),
-    "back": (0.0, 5.6), "front": (0.0, 1.9), "door": (-3.3, 2.4),
-    "back_left": (-2.2, 5.4), "back_right": (2.2, 5.4),
+PLACES = {   # kept near the middle: a vertical frame is narrow
+    "left": (-1.1, 3.3), "center": (0.0, 3.7), "right": (1.1, 3.3),
+    "back": (0.0, 5.6), "front": (0.0, 2.1), "door": (-3.3, 2.4),
+    "back_left": (-1.5, 5.3), "back_right": (1.5, 5.3),
 }
 
 W, D, H = 8.0, 7.0, 3.2   # room width, depth, wall height
@@ -495,6 +503,7 @@ class Location:
         self.places = dict(PLACES)
         self.textures = {}  # "floor" / "wall" / "furniture" -> downloaded texture set
         self.custom = False  # True when the set comes from the user's own .blend
+        self.ceiling = False
 
     def surface(self, kind, color, rough=0.6, tint=None):
         """Best material for a surface: the user's materials.blend, then downloaded textures, then flat colour."""
@@ -543,6 +552,14 @@ def build_room(loc, pal, back=True, left=True, right=True, door=True):
                  mat=material("brass", "#b08a45", rough=0.3, metal=1.0), parent=r)
     if right:
         mesh("wall_right", "box", (0.2, D + 2, H), (W / 2 + 0.1, D / 2 - 0.5, H / 2), mat=wall, parent=r)
+    if back and left and right:
+        # a ceiling closes the black void above the set in vertical shots
+        ceil = material(f"{loc.id}_ceiling", "#5d5a55", rough=0.9)
+        mesh("ceiling", "box", (W + 0.4, D + 2.6, 0.1), (0, D / 2 - 0.8, H + 0.05), mat=ceil, parent=r)
+        mesh("cornice", "box", (W, 0.12, 0.12), (0, D - 0.06, H - 0.06), mat=trim, parent=r)
+        panel = material("ceiling_light", "#fff1dc", 0.5, emission="#fff1dc", strength=3.0)
+        mesh("ceiling_light", "box", (1.4, 0.7, 0.04), (0, 3.9, H - 0.02), mat=panel, parent=r)
+        loc.ceiling = True
     loc.slots["floor"] = (0.9, 2.6, 0.0)
 
 
@@ -924,7 +941,7 @@ def make_templates(out_dir):
 # ----------------------------------------------------------------- props
 
 PROP_SIZES = {
-    "key": 0.14, "phone": 0.2, "letter": 0.3, "glass": 0.18, "cup": 0.14, "bottle": 0.38,
+    "key": 0.14, "phone": 0.2, "letter": 0.3, "glass": 0.18, "wine_glass": 0.19, "cup": 0.14, "bottle": 0.38,
     "watch": 0.12, "ring": 0.07, "jewel": 0.16, "necklace": 0.25, "painting": 0.9, "bag": 0.5,
     "briefcase": 0.5, "safe": 0.6, "candlestick": 0.4, "laptop": 0.4, "photo": 0.25,
     "footprints": 1.6, "chalk_outline": 1.9, "book": 0.28, "glove": 0.24, "umbrella": 0.95,
@@ -932,6 +949,39 @@ PROP_SIZES = {
 }
 PROP_TYPES = list(PROP_SIZES)
 SCALE_UP = 1.5   # props are a little bigger than life so they read on a phone screen
+
+
+def lathe(name, profile, mat, parent, loc=(0, 0, 0), segments=32, smooth=True):
+    """Spin a (radius, height) profile around Z: glasses, bottles, cups."""
+    me = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    rings = []
+    for r, z in profile:
+        ring = []
+        for i in range(segments):
+            a = 2 * math.pi * i / segments
+            ring.append(bm.verts.new((r * math.cos(a), r * math.sin(a), z)))
+        rings.append(ring)
+    for k in range(len(rings) - 1):
+        for i in range(segments):
+            j = (i + 1) % segments
+            try:
+                bm.faces.new((rings[k][i], rings[k][j], rings[k + 1][j], rings[k + 1][i]))
+            except ValueError:
+                pass
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
+    bm.normal_update()
+    bm.to_mesh(me)
+    bm.free()
+    if smooth:
+        for p in me.polygons:
+            p.use_smooth = True
+    o = bpy.data.objects.new(name, me)
+    collection().objects.link(o)
+    o.location = loc
+    o.parent = parent
+    me.materials.append(mat)
+    return o
 
 
 def build_prop(ptype, name, parent):
@@ -962,7 +1012,29 @@ def build_prop(ptype, name, parent):
         if t == "letter":
             for i in range(5):
                 m("line", "box", (0.15 * k, 0.003 * k, 0.0005), (0, (0.05 - i * 0.022) * k, 0.0025), rot=(0, 0, math.radians(12)), mat=black)
-    elif t in ("glass", "cup", "bottle", "vase"):
+    elif t in ("glass", "wine_glass"):
+        glassm = material("glass_clear", "#dfeef2", 0.03, transmission=0.9)
+        prof = [(0, 0), (0.036, 0), (0.037, 0.004), (0.008, 0.012), (0.005, 0.03), (0.005, 0.075),
+                (0.014, 0.088), (0.036, 0.11), (0.043, 0.14), (0.041, 0.17), (0.039, 0.19), (0.037, 0.19),
+                (0.039, 0.168), (0.04, 0.14), (0.033, 0.112), (0.012, 0.092), (0, 0.09)]
+        lathe("wine_glass", [(r * k, z * k) for r, z in prof], glassm, root)
+        wine = [(0, 0.093), (0.012, 0.094), (0.031, 0.112), (0.037, 0.13), (0, 0.13)]
+        lathe("wine", [(r * k, z * k) for r, z in wine], material("wine", "#4a0a14", 0.15), root)
+    elif t in ("cup", "bottle", "vase"):
+        if t == "bottle":
+            bm_ = material("bottle_glass", "#1d3d22", 0.08, transmission=0.6)
+            prof = [(0, 0), (0.037, 0), (0.038, 0.01), (0.038, 0.2), (0.033, 0.235), (0.016, 0.265),
+                    (0.014, 0.31), (0.016, 0.315), (0.016, 0.325), (0, 0.325)]
+            lathe("bottle", [(r * k, z * k) for r, z in prof], bm_, root)
+            m("label", "cyl", (0.078 * k, 0.078 * k, 0.07 * k), (0, 0, 0.12 * k), mat=material("label", "#e9dfc6", 0.7))
+            m("cap", "cyl", (0.034 * k, 0.034 * k, 0.03 * k), (0, 0, 0.32 * k), mat=material("foil", "#6b1220", 0.3, 0.6))
+            return root
+        if t == "cup":
+            cer = material("ceramic", "#e8e4dc", 0.3)
+            prof = [(0, 0), (0.03, 0), (0.035, 0.005), (0.042, 0.08), (0.044, 0.09), (0.04, 0.09), (0.037, 0.012), (0, 0.012)]
+            lathe("cup", [(r * k, z * k) for r, z in prof], cer, root)
+            m("handle", "torus", (0.04 * k, 0.04 * k, 0.05 * k), (0.047 * k, 0, 0.05 * k), rot=(math.radians(90), 0, 0), mat=cer)
+            return root
         if t == "glass":
             m("glass", "cyl", (0.07 * k, 0.07 * k, 0.12 * k), (0, 0, 0.06 * k), mat=material("glass", "#cfe3ea", 0.05, transmission=0.95))
             m("liquid", "cyl", (0.06 * k, 0.06 * k, 0.05 * k), (0, 0, 0.03 * k), mat=material("wine", "#5a0f1a", 0.1))
@@ -1279,6 +1351,212 @@ def animate(rig, action, f0, f1, place, cam_pos, target_pos, chair, door):
     hold_to_end()
 
 
+# ----------------------------------------------------------------- Mixamo actors (rigged characters + animations)
+
+ANIM_CACHE = {}
+LOOPING = {"idle", "walk", "run", "talk", "nervous", "look", "sit"}
+ACTION_TO_ANIM = {
+    "idle": "idle", "stand": "idle", "nervous": "nervous", "walk": "walk", "enter": "walk", "run": "run",
+    "exit": "run", "leave": "run", "point": "point", "look": "look", "talk": "talk", "sit": "sit",
+    "turn": "idle", "fall": "collapse", "lying": "collapse", "body": "collapse", "unconscious": "collapse",
+    "crouch": "nervous", "hands_up": "hands_up", "drink": "drink",
+}
+
+
+def action_fcurves(action):
+    try:
+        fc = action.fcurves   # Blender 4.x and older
+        if len(fc):
+            return list(fc)
+    except Exception:
+        pass
+    out = []
+    for layer in getattr(action, "layers", []):   # Blender 4.4+ / 5.x slotted actions
+        for strip in layer.strips:
+            for cb in getattr(strip, "channelbags", []):
+                out.extend(cb.fcurves)
+    return out
+
+
+def _bone_prefix(names):
+    for n in names:
+        if n.endswith("Hips"):
+            return n[:-4]
+    return None
+
+
+def load_animation(name, path):
+    """Import a Mixamo 'without skin' FBX once and keep only its action."""
+    if name in ANIM_CACHE:
+        return ANIM_CACHE[name]
+    before_o, before_a = set(bpy.data.objects), set(bpy.data.actions)
+    try:
+        bpy.ops.import_scene.fbx(filepath=path)
+    except Exception as e:
+        warn(f"Animation {path} couldn't be imported: {e}")
+        ANIM_CACHE[name] = None
+        return None
+    new_objs = [o for o in bpy.data.objects if o not in before_o]
+    act = None
+    for o in new_objs:
+        if o.type == "ARMATURE" and o.animation_data and o.animation_data.action:
+            act = o.animation_data.action
+    if act is None:
+        new_a = [a for a in bpy.data.actions if a not in before_a]
+        act = new_a[0] if new_a else None
+    for o in new_objs:
+        bpy.data.objects.remove(o, do_unlink=True)
+    if act is None:
+        ANIM_CACHE[name] = None
+        return None
+    act.name = f"RS_{name}"
+    act.use_fake_user = True
+    bones = []
+    for fc in action_fcurves(act):
+        m = re.match(r'pose\.bones\["([^"]+)"\]', fc.data_path)
+        if m:
+            bones.append(m.group(1))
+    ANIM_CACHE[name] = (act, _bone_prefix(bones))
+    return ANIM_CACHE[name]
+
+
+class Actor:
+    """One rigged character for the whole video; each shot adds its animation on its own NLA track."""
+
+    def __init__(self, cid, path, height):
+        self.cid = cid
+        self.root = import_asset(path, f"ACTOR_{cid}", height, axis="height")
+        self.arm = None
+        if self.root:
+            stack = list(self.root.children)
+            while stack:
+                o = stack.pop()
+                if o.type == "ARMATURE":
+                    self.arm = o
+                    break
+                stack.extend(o.children)
+        self.ok = self.root is not None and self.arm is not None
+        self.last_end = -10
+        self.highlights = []
+        if self.ok:
+            ad = self.arm.animation_data or self.arm.animation_data_create()
+            ad.action = None
+            prefix = None
+            for v in ANIM_CACHE.values():
+                if v and v[1]:
+                    prefix = v[1]
+                    break
+            mine = _bone_prefix([b.name for b in self.arm.data.bones])
+            if prefix and mine is not None and mine != prefix:
+                # e.g. "mixamorig1:" vs "mixamorig:": rename bones (vertex groups follow)
+                for b in self.arm.data.bones:
+                    if b.name.startswith(mine):
+                        b.name = prefix + b.name[len(mine):]
+            self.root.location = OFFSCREEN
+            set_interp("CONSTANT")
+            self.root.keyframe_insert("location", frame=0)
+            set_interp("BEZIER")
+
+    def strip(self, _track, anim, a, b, hold=False, last_frame=False):
+        """Each piece of animation goes on its own NLA track (newer tracks win where they overlap)."""
+        entry = ANIM_CACHE.get(anim) or ANIM_CACHE.get("idle")
+        if not entry or b < a:
+            return None
+        act = entry[0]
+        track = self.arm.animation_data.nla_tracks.new()
+        track.name = f"{anim}_{a}"
+        st = track.strips.new(f"{anim}_{a}", int(a), act)
+        try:
+            if getattr(act, "slots", None) and len(act.slots) and hasattr(st, "action_slot"):
+                st.action_slot = act.slots[0]
+        except Exception:
+            pass
+        s0, s1 = act.frame_range
+        if last_frame:
+            st.action_frame_start = max(s0, s1 - 1)
+            st.action_frame_end = s1
+            st.repeat = max(1.0, float(b - a))
+        elif anim in LOOPING:
+            st.repeat = max(0.1, (b - a + 1) / max(1.0, s1 - s0))
+        st.extrapolation = "HOLD_FORWARD" if (hold or last_frame) else "NOTHING"
+        st.blend_in = st.blend_out = 0
+        return st
+
+    def animate(self, action, f0, f1, place, cam_pos, target_pos, chair, door):
+        R = self.root
+        dur = max(1, f1 - f0)
+        to_cam = face_angle(cam_pos.x - place.x, cam_pos.y - place.y) * 0.55
+        facing = to_cam
+        if target_pos is not None and action in ("point", "look", "talk"):
+            facing = face_angle(target_pos.x - place.x, target_pos.y - place.y)
+        set_interp("CONSTANT")
+        if self.last_end < f0 - 1:
+            R.location = OFFSCREEN
+            R.keyframe_insert("location", frame=max(1, f0 - 1))
+        R.location = OFFSCREEN
+        R.keyframe_insert("location", frame=f1 + 1)
+        set_interp("BEZIER")
+        track = None
+
+        def put(frame, loc, rz, interp="CONSTANT"):
+            set_interp(interp)
+            R.location = loc
+            R.rotation_euler = (0, 0, rz)
+            R.keyframe_insert("location", frame=frame)
+            R.keyframe_insert("rotation_euler", frame=frame)
+            set_interp("BEZIER")
+
+        anim = ACTION_TO_ANIM.get(action, "idle")
+        if action in ("walk", "enter"):
+            start = door if door is not None else place + Vector((-3.0, 0.6, 0))
+            mid = f0 + int(dur * 0.6)
+            walk_len = 1.35 * (mid - f0) / FPS             # walking speed ~1.35 m/s
+            d = place - start
+            d.z = 0
+            if d.length > walk_len:
+                start = place - d.normalized() * walk_len
+            heading = face_angle(place.x - start.x, place.y - start.y)
+            put(f0, start, heading, "LINEAR")
+            put(mid, place, heading, "LINEAR")
+            put(min(f1, mid + 8), place, facing)
+            self.strip(track, "walk", f0, mid)
+            self.strip(track, "idle", mid + 1, f1)
+        elif action in ("run", "exit", "leave"):
+            end = door if door is not None else place + Vector((-3.5, 0, 0))
+            heading = face_angle(end.x - place.x, end.y - place.y)
+            put(f0, place, heading, "LINEAR")
+            put(f1 - 1, end, heading, "LINEAR")
+            self.strip(track, "run", f0, f1)
+        elif action == "sit" and chair is not None:
+            put(f0, Vector((chair[0], chair[1], 0)), chair[2])
+            self.strip(track, "sit", f0, f1)
+        elif action == "turn":
+            t = f0 + int(dur * 0.35)
+            put(f0, place, facing + math.pi)
+            put(t, place, facing + math.pi, "BEZIER")
+            put(t + 16, place, facing, "BEZIER")
+            self.strip(track, "idle", f0, t - 1)
+            self.strip(track, "walk", t, t + 16)
+            self.strip(track, "idle", t + 17, f1)
+        elif action == "fall":
+            hit = f0 + max(6, int(dur * 0.3))
+            put(f0, place, facing)
+            self.strip(track, "nervous" if "nervous" in ANIM_CACHE else "idle", f0, hit - 1)
+            self.strip(track, "collapse", hit, f1, hold=True)
+        elif action in ("lying", "body", "unconscious"):
+            put(f0, place, facing)
+            self.strip(track, "collapse", f0, f1, last_frame=True)
+        else:
+            put(f0, place, facing)
+            self.strip(track, anim, f0, f1, hold=anim not in LOOPING)
+        # hold the final position until the cut
+        set_interp("CONSTANT")
+        R.keyframe_insert("location", frame=f1)
+        R.keyframe_insert("rotation_euler", frame=f1)
+        set_interp("BEZIER")
+        self.last_end = f1
+
+
 # ----------------------------------------------------------------- cameras
 
 def make_camera(name, lens):
@@ -1296,12 +1574,20 @@ def make_camera(name, lens):
     return o, target
 
 
-def camera_moves(shot_type, focus, set_origin, size=0.3):
+def camera_moves(shot_type, focus, set_origin, size=0.3, ceiling=False):
     """Returns (lens, start_pos, end_pos, start_target, end_target, dof) in world space."""
     O = set_origin
     f = focus
     rnd = random.Random(str(focus))
     side = rnd.choice((-1, 1))
+    if ceiling and shot_type == "establishing":
+        return 16, O + Vector((side * 3.1, -0.6, 2.85)), O + Vector((side * 2.3, 0.3, 2.55)), \
+            O + Vector((0, 4.6, 0.7)), O + Vector((0, 4.4, 0.9)), None
+    if ceiling and shot_type == "wide":
+        return 20, O + Vector((side * 1.2, -1.2, 1.75)), O + Vector((side * 0.8, -0.4, 1.65)), \
+            O + Vector((0, 4.2, 1.05)), O + Vector((0, 4.3, 1.05)), None
+    if ceiling and shot_type in ("overhead", "top"):
+        return 16, f + Vector((0.01, -0.35, 2.95 - f.z)), f + Vector((0.01, -0.25, 2.6 - f.z)), f, f, None
     if shot_type in ("establishing",):
         return 18, O + Vector((side * 1.0, -4.2, 5.2)), O + Vector((side * 0.4, -3.0, 3.4)), \
             O + Vector((0, 4.5, 0.4)), O + Vector((0, 4.2, 0.9)), None
@@ -1398,12 +1684,26 @@ def configure_render(scene, plan, mode, engine_override):
             pass
     if fx.get("glow", True):
         setup_glow(scene, float(fx.get("glow_strength", 0.45)))
-    r.image_settings.file_format = "PNG"
+    set_frame_format(scene, mode)
+    return engine_set
+
+
+def set_frame_format(scene, mode="final"):
+    """Video frames as high-quality JPEG (about 8x smaller than PNG, same look after H.264);
+    preview stills as PNG."""
+    s = scene.render.image_settings
+    if mode == "preview":
+        s.file_format = "PNG"
+    else:
+        s.file_format = "JPEG"
+        try:
+            s.quality = 95
+        except Exception:
+            pass
     try:
-        r.image_settings.color_mode = "RGB"
+        s.color_mode = "RGB"
     except Exception:
         pass
-    return engine_set
 
 
 # ----------------------------------------------------------------- main build
@@ -1474,8 +1774,27 @@ def build(plan, assets_dir):
         props[p["id"]] = dict(holder=holder, root=root, size=size, location=L.id, on=[])
     progress("blender", 25, "Props placed")
 
-    # -- shots
+    # -- rigged characters (Mixamo) when the user supplied characters + animations
     char_specs = {c["id"]: c for c in plan.get("characters", [])}
+    actors = {}
+    anims = plan.get("animations") or {}
+    if plan.get("cast") and "idle" in anims:
+        for name, path in anims.items():
+            if os.path.exists(path):
+                load_animation(name, path)
+        if ANIM_CACHE.get("idle"):
+            for cid, path in plan["cast"].items():
+                if not os.path.exists(path):
+                    continue
+                spec = char_specs.get(cid, {})
+                act = Actor(cid, path, float(spec.get("height", 1.75)))
+                if act.ok:
+                    actors[cid] = act
+                else:
+                    warn(f"{path}: no rig found, using a mannequin for {cid}")
+        progress("blender", 28, f"{len(actors)} characters cast, {sum(1 for v in ANIM_CACHE.values() if v)} animations")
+
+    # -- shots
     alarm_on = []
     lineup_order = [c["id"] for c in plan.get("characters", [])]
     for si, shot in enumerate(shots):
@@ -1524,7 +1843,12 @@ def build(plan, assets_dir):
         if stype in ("closeup", "closeup_prop", "clue", "insert") and focus_id not in props and focus_id in positions:
             stype = "character"
 
-        lens, p0, p1, t0, t1, dof = camera_moves(stype, focus, L.origin, size)
+        lens, p0, p1, t0, t1, dof = camera_moves(stype, focus, L.origin, size, ceiling=L.ceiling)
+        if stype in ("wide", "establishing") and positions:
+            # aim the wide at the people in it, not the middle of the room
+            cx = sum(v.x for v in positions.values()) / len(positions) - L.origin.x
+            shift = Vector((cx * 0.8, 0, 0))
+            p0, p1, t0, t1 = p0 + shift, p1 + shift, t0 + shift, t1 + shift
         cam, target = make_camera(f"CAM_{si + 1:02d}", lens)
         # Ease-out push (quick start, gentle settle) plus a slow handheld drift.
         shake = float(fx.get("handheld", 1.0)) * {"overhead": 0.3, "establishing": 0.5, "lineup": 0.5}.get(stype, 1.0)
@@ -1587,6 +1911,16 @@ def build(plan, assets_dir):
                 target_pos = world_pos(props[tgt]["holder"])
             elif tgt in positions and tgt != cid:
                 target_pos = positions[tgt]
+            if cid in actors:
+                ch = (L.p(L.chair[0], L.chair[1]).x, L.p(L.chair[0], L.chair[1]).y, L.chair[2]) if L.chair else None
+                actors[cid].animate((a.get("action") or "idle").lower(), f0, f1, place, p1, target_pos, ch, door)
+                if cid in _as_list(shot.get("highlight")):
+                    actors[cid].highlights.append((f0, f1))
+                if shot.get("shot") == "lineup":
+                    white = material("lineup_label", "#e8e4dc", 0.6, emission="#e8e4dc", strength=0.6)
+                    text(f"label_{cid}_{si}", lineup_label(spec.get("name", cid)), place + Vector((0, 0.65, 2.3)),
+                         size=0.16, mat=white)
+                continue
             if asset:
                 root = import_asset(asset, f"CHR_{cid}_{si}", float(spec.get("height", 1.75)), axis="height")
                 if root:
@@ -1612,12 +1946,27 @@ def build(plan, assets_dir):
                 add_outline(mesh_children(rig.root), [(f0, f1)], 0.02)
             if shot.get("shot") == "lineup":
                 white = material("lineup_label", "#e8e4dc", 0.6, emission="#e8e4dc", strength=0.6)
-                text(f"label_{cid}_{si}", spec.get("name", cid).upper(), place + Vector((0, 0.65, 2.15)), size=0.13, mat=white)
+                text(f"label_{cid}_{si}", lineup_label(spec.get("name", cid)), place + Vector((0, 0.65, 2.3)),
+                     size=0.16, mat=white)
 
         for h in _as_list(shot.get("highlight")):
             if h in props:
                 props[h]["on"].append((f0, f1))
         progress("blender", 25 + 55 * (si + 1) / len(shots), f"Shot {si + 1} of {len(shots)} set up")
+
+    for act in actors.values():
+        if act.highlights:
+            add_outline(mesh_children(act.root), act.highlights, 0.012)
+
+    # numbered evidence markers, shown only when the camera studies that prop
+    marker_n = 0
+    for pid, p in props.items():
+        shots_on = [(s["start_frame"], s["end_frame"]) for s in shots
+                    if s.get("focus") == pid and s.get("shot") in ("closeup", "overhead", "clue", "insert")]
+        if not shots_on or not fx.get("markers", True):
+            continue
+        marker_n += 1
+        add_evidence_marker(p, marker_n, shots_on)
 
     # clue outlines
     for pid, p in props.items():
@@ -1635,6 +1984,42 @@ def build(plan, assets_dir):
                 fr += 12
                 on = not on
     return scene
+
+
+def add_evidence_marker(prop, number, shots_on):
+    yellow = material("evidence_yellow", "#f2c21b", 0.45)
+    black = material("evidence_black", "#141414", 0.5)
+    holder = prop["holder"]
+    s = max(0.6, min(1.4, prop["size"] * 3))
+    root = empty(f"marker_{number}", parent=holder)
+    root.location = (prop["size"] * 0.9 + 0.05, -0.12, 0)
+    root.rotation_euler = (0, 0, math.radians(-25))
+    for side in (-1, 1):
+        mesh("tent", "box", (0.09 * s, 0.004, 0.08 * s), (0, side * 0.022 * s, 0.035 * s),
+             rot=(math.radians(side * 28), 0, 0), mat=yellow, parent=root)
+    text("num", str(number), (0, -0.045 * s, 0.04 * s), size=0.05 * s, mat=black,
+         rot=(math.radians(62), 0, 0), parent=root)
+    root.scale = (0, 0, 0)
+    key(root, "scale", 1, constant=True)
+    for a, b in shots_on:
+        root.scale = (1, 1, 1)
+        key(root, "scale", a, constant=True)
+        root.scale = (0, 0, 0)
+        key(root, "scale", b + 1, constant=True)
+
+
+def lineup_label(name):
+    """'The business partner' -> 'BUSINESS\nPARTNER' so names never run into each other."""
+    words = [w for w in str(name).upper().split() if w not in ("THE", "A", "AN")] or [str(name).upper()]
+    lines, cur = [], ""
+    for w in words:
+        if cur and len(cur) + 1 + len(w) > 9:
+            lines.append(cur)
+            cur = w
+        else:
+            cur = (cur + " " + w).strip()
+    lines.append(cur)
+    return "\n".join(lines[:2])
 
 
 def _as_list(v):
@@ -1661,6 +2046,7 @@ def main():
     ap.add_argument("--sound", default="")                    # narration to put on the project's timeline
     ap.add_argument("--render-existing", action="store_true") # render a saved (edited) project
     ap.add_argument("--blend", default="")
+    ap.add_argument("--resume", action="store_true")          # keep frames already rendered, do the rest
     args = ap.parse_args(argv)
 
     if args.template:
@@ -1702,13 +2088,14 @@ def main():
         return
 
     total = plan["total_frames"]
-    state = {"n": 0}
+    resume_setup(scene, args)
+    state = {"n": count_frames(args.out), "start": count_frames(args.out)}
 
     def on_frame(_scene, *_a):
         state["n"] += 1
         el = time.time() - started
-        left = el / state["n"] * (total - state["n"])
-        progress("render", state["n"] / total * 100,
+        left = el / max(1, state["n"] - state["start"]) * (total - state["n"])
+        progress("render", min(100, state["n"] / total * 100),
                  f"Rendering frame {state['n']} of {total} (about {int(left // 60)} min {int(left % 60)} s left)")
 
     bpy.app.handlers.render_post.append(on_frame)
@@ -1716,6 +2103,22 @@ def main():
     bpy.ops.render.render(animation=True)
     emit("done", frames=total, engine=engine, seconds=round(time.time() - started, 1),
          pattern=os.path.join(args.out, "f_%04d.png"))
+
+
+def count_frames(folder):
+    try:
+        return len([f for f in os.listdir(folder) if f.startswith("f_")])
+    except OSError:
+        return 0
+
+
+def resume_setup(scene, args):
+    """With --resume, frames that already exist are skipped, so a failed render continues."""
+    scene.render.use_overwrite = not args.resume
+    try:
+        scene.render.use_placeholder = False
+    except Exception:
+        pass
 
 
 def save_project(scene, args):
@@ -1758,21 +2161,18 @@ def render_existing(args, plan):
         scene.render.use_sequencer = False
     except Exception:
         pass
-    scene.render.image_settings.file_format = "PNG"
-    try:
-        scene.render.image_settings.color_mode = "RGB"
-    except Exception:
-        pass
+    set_frame_format(scene, "final")
     os.makedirs(args.out, exist_ok=True)
     scene.render.filepath = os.path.join(args.out, "f_")
+    resume_setup(scene, args)
     started = time.time()
-    state = {"n": 0}
+    state = {"n": count_frames(args.out), "start": count_frames(args.out)}
 
     def on_frame(_scene, *_a):
         state["n"] += 1
         el = time.time() - started
-        left = el / state["n"] * (total - state["n"])
-        progress("render", state["n"] / total * 100,
+        left = el / max(1, state["n"] - state["start"]) * (total - state["n"])
+        progress("render", min(100, state["n"] / total * 100),
                  f"Rendering frame {state['n']} of {total} (about {int(left // 60)} min {int(left % 60)} s left)")
 
     bpy.app.handlers.render_post.append(on_frame)

@@ -37,13 +37,14 @@ BLENDER_SCRIPT = os.path.join(HERE, "blender", "build_story.py")
 # Building blocks the Blender script knows how to make. Keep in sync with blender/build_story.py.
 LOCATION_TYPES = ["apartment", "office", "museum", "alley", "study", "vault", "kitchen"]
 MOODS = ["night", "day", "noir", "alarm"]
-PROP_TYPES = ["key", "keycard", "phone", "letter", "receipt", "photo", "glass", "cup", "bottle", "vase",
+PROP_TYPES = ["key", "keycard", "phone", "letter", "receipt", "photo", "glass", "wine_glass", "cup", "bottle", "vase",
               "watch", "ring", "necklace", "jewel", "painting", "bag", "briefcase", "safe", "candlestick",
               "laptop", "book", "glove", "umbrella", "flashlight", "clock", "footprints", "chalk_outline"]
 PROP_PLACES = ["table", "floor", "wall", "shelf", "pedestal", "counter"]
 SHOT_TYPES = ["establishing", "wide", "closeup", "character", "reveal", "overhead", "dolly", "lineup", "low"]
 ACTIONS = ["idle", "nervous", "walk", "run", "point", "look", "talk", "sit", "turn", "fall", "lying",
-           "crouch", "hands_up"]
+           "crouch", "hands_up", "drink"]
+MAX_WORDS_PER_SHOT = 9   # longer lines are split into several shots so the picture keeps changing
 PLACES = ["left", "center", "right", "back", "front", "door", "back_left", "back_right"]
 ACCESSORIES = ["none", "hat", "cap", "glasses", "mask", "hair", "long_hair", "tie", "apron"]
 COLORS = ["red", "maroon", "pink", "orange", "mustard", "yellow", "olive", "green", "teal", "blue", "navy",
@@ -59,26 +60,32 @@ WORDS_PER_SECOND = 2.6
 # ----------------------------------------------------------------- Poly Haven (free CC0 textures + HDRIs)
 PH_API = "https://api.polyhaven.com"
 PH_UA = {"User-Agent": "ReelStudio/0.5 (desktop app; github.com/gullubutt1/Clipper)"}
-# surface kind -> (keywords in the asset id, Poly Haven category it should have, metres one tile covers)
-SURFACE_RULES = {
-    "wood_floor": (["wood_floor", "parquet", "laminate_floor", "floor_planks", "herringbone", "wooden_floor"], "floor", 2.5),
-    "marble_floor": (["marble"], None, 2.5),
-    "tile_floor": (["floor_tiles", "tiles"], "floor", 2.0),
-    "concrete_floor": (["concrete_floor", "brushed_concrete", "polished_concrete", "concrete"], "floor", 3.0),
-    "carpet": (["carpet"], None, 1.5),
-    "street": (["asphalt", "cobblestone"], "floor", 4.0),
-    "plaster": (["plaster", "painted_wall", "beige_wall", "white_wall", "wall_paint"], "wall", 3.0),
-    "brick": (["brick_wall", "red_brick", "brick"], "wall", 3.0),
-    "wood": (["wood_table", "fine_wood", "oak", "walnut", "wood_planks", "wooden", "wood"], "wood", 1.2),
-    "metal": (["metal_plate", "brushed_metal", "metal"], "metal", 1.5),
+# Hand-picked Poly Haven textures (asset id lists) and how many metres one tile covers.
+SURFACE_PICKS = {
+    "wood_floor": (["herringbone_parquet", "laminate_floor", "laminate_floor_02", "rectangular_parquet",
+                    "diagonal_parquet", "plank_flooring", "plank_flooring_02", "oak_wood_planks"], 2.5),
+    "marble_floor": (["marble_tiles", "marble_01", "large_grey_tiles"], 2.5),
+    "tile_floor": (["floor_tiles_02", "floor_tiles_06", "interior_tiles", "long_white_tiles", "grey_tiles",
+                    "large_floor_tiles_02"], 2.0),
+    "concrete_floor": (["concrete_floor_02", "brushed_concrete", "painted_concrete", "hangar_concrete_floor",
+                        "concrete_floor_painted"], 3.0),
+    "office_floor": (["linoleum_brown", "laminate_floor_03", "painted_concrete", "large_grey_tiles"], 2.5),
+    "street": (["asphalt_02", "clean_asphalt", "cobblestone_floor_01", "pavement_02"], 4.0),
+    "plaster": (["beige_wall_001", "beige_wall_002", "grey_plaster", "grey_plaster_02", "grey_plaster_03",
+                 "clay_plaster"], 3.0),
+    "panel": (["dark_paneled_wood"], 2.0),
+    "brick": (["brick_wall_001", "brick_wall_02", "dark_brick_wall", "large_red_bricks", "brick_wall_04"], 3.0),
+    "wood": (["walnut_veneer", "oak_veneer_01", "dark_wood", "cherry_veneer", "black_walnut_veneer_01",
+              "fine_grained_wood", "kitchen_wood"], 1.2),
+    "metal": (["metal_plate", "metal_plate_02", "blue_metal_plate"], 1.5),
 }
 LOCATION_SURFACES = {
     "apartment": {"floor": ["wood_floor"], "wall": ["plaster"], "furniture": ["wood"]},
-    "office": {"floor": ["carpet", "concrete_floor"], "wall": ["plaster"], "furniture": ["wood"]},
-    "museum": {"floor": ["marble_floor", "tile_floor"], "wall": ["plaster"], "furniture": ["wood"]},
+    "office": {"floor": ["office_floor"], "wall": ["plaster"], "furniture": ["wood"]},
+    "museum": {"floor": ["marble_floor"], "wall": ["plaster"], "furniture": ["wood"]},
     "alley": {"floor": ["street"], "wall": ["brick"], "furniture": ["wood"]},
-    "study": {"floor": ["wood_floor"], "wall": ["plaster"], "furniture": ["wood"]},
-    "vault": {"floor": ["concrete_floor"], "wall": ["metal", "concrete_floor"], "furniture": ["metal"]},
+    "study": {"floor": ["wood_floor"], "wall": ["panel", "plaster"], "furniture": ["wood"]},
+    "vault": {"floor": ["concrete_floor"], "wall": ["metal"], "furniture": ["metal"]},
     "kitchen": {"floor": ["tile_floor"], "wall": ["plaster"], "furniture": ["wood"]},
     "lineup": {"floor": ["concrete_floor"], "wall": ["plaster"]},
 }
@@ -125,13 +132,7 @@ def _pick(candidates, seed):
 
 
 def ph_candidates(index, kind):
-    keywords, category, _ = SURFACE_RULES[kind]
-    by_id = [k for k in index if any(w in k for w in keywords)]
-    if category:
-        strict = [k for k in by_id if category in [c.lower() for c in index[k].get("categories", [])]]
-        if strict:
-            return strict
-    return by_id
+    return [k for k in SURFACE_PICKS[kind][0] if k in index]
 
 
 def ph_texture(root, asset_id, res="1k"):
@@ -166,7 +167,7 @@ def fetch_looks(script, models_dir, seed, res="1k"):
                         continue
                     tex = ph_texture(root, asset, res)
                     if tex:
-                        tex["scale"] = SURFACE_RULES[kind][2]
+                        tex["scale"] = SURFACE_PICKS[kind][1]
                         tex["asset"] = asset
                         surf[part] = tex
                         used.append(asset)
@@ -305,11 +306,12 @@ THE BUILDING BLOCKS (use only these exact words)
   their names shown), low (low angle on a person)
 - Character actions: {", ".join(ACTIONS)}
   walk = enters from the door to their place; run = leaves through the door; turn = starts with their back to
-  us and turns around; lying = lies on the floor (a victim); fall = collapses during the shot; point/look/talk
-  aim at "target"
+  us and turns around; lying = lies on the floor (a victim); fall = collapses during the shot; drink = drinks
+  from a glass; point/look/talk aim at "target"
 - Character places: {", ".join(PLACES)}, or the id of a prop in that location (they stand next to it)
 - Character look: color and pants from [{", ".join(COLORS)}], skin from [{", ".join(SKINS)}],
   accessory from [{", ".join(ACCESSORIES)}], build slim/average/broad, height 1.55–1.95.
+  gender man/woman, age young/old (used to cast the right 3D character).
   Give every character a different color so viewers can tell them apart.
 
 MY OWN 3D MODELS (use these ids for characters or props when they fit; anything else is built from shapes)
@@ -319,7 +321,10 @@ RULES
 1. 14–20 shots. All narration together 110–150 words, so the video is 45–60 seconds.
 2. One beat per shot: 4–14 words of narration each, so the picture changes every 2–3 seconds. Short,
    punchy sentences, written to be heard. Vary shot types; don't use the same shot type twice in a row.
-3. Shot 1 is the hook: the first sentence must make people stop scrolling.
+3. Shot 1 is the hook: a closeup or character shot (never a wide), and the first sentence must make people
+   stop scrolling.
+3b. SHOW what the narration says: if someone drinks, collapses, walks in, points or runs, that shot uses that
+   action. Never narrate an event while the characters just stand there.
 4. Introduce the suspects early (a lineup shot works well).
 5. PLANT the key clue in an early closeup WITHOUT highlight, so it's there but easy to miss.
 6. Near the end, return to that clue: same prop, "highlight": its id, "flashback": true.
@@ -338,8 +343,8 @@ Reply with ONLY this JSON in one code block:
  "culprit": "character id",
  "twist_explained": "one or two sentences",
  "characters": [
-  {{"id": "guard", "name": "The night guard", "color": "navy", "pants": "charcoal", "skin": "medium",
-    "accessory": "cap", "build": "broad", "height": 1.85}}
+  {{"id": "guard", "name": "The night guard", "gender": "man", "age": "old", "color": "navy",
+    "pants": "charcoal", "skin": "medium", "accessory": "cap", "build": "broad", "height": 1.85}}
  ],
  "locations": [{{"id": "gallery", "type": "museum", "mood": "alarm"}}],
  "props": [{{"id": "keycard", "type": "keycard", "location": "gallery", "place": "table"}}],
@@ -409,6 +414,7 @@ def normalize_script(data):
             "accessory": pick(c.get("accessory"), ACCESSORIES, "none"),
             "build": pick(c.get("build"), ["slim", "average", "broad"], "average"),
             "height": height, "asset": c.get("asset"),
+            "gender": guess_gender(c), "age": guess_age(c),
         })
     char_ids = {c["id"] for c in chars}
 
@@ -493,6 +499,7 @@ def normalize_script(data):
             "narration": narration, "text": str(s.get("text") or "").strip()[:32],
             "flashback": bool(s.get("flashback")),
         })
+    shots = split_long_shots(shots, prop_ids)
     if len(shots) < 3:
         raise ValueError("The script needs at least 3 shots. Ask Claude to write the full script and paste it again.")
     script.update(characters=chars, locations=locs, props=props, shots=shots)
@@ -506,9 +513,173 @@ def normalize_script(data):
     return script, warnings
 
 
+WOMAN_WORDS = ("woman", "wife", "mother", "daughter", "maid", "lady", "girl", "sister", "aunt", "actress",
+               "widow", "queen", "mrs", "miss", "she", "her", "niece", "grandmother", "bride", "waitress", "heiress")
+OLD_WORDS = ("old", "elderly", "grand", "retired", "senior", "aged", "widow", "uncle", "aunt", "father", "mother",
+             "professor", "butler", "judge", "colonel", "lord", "baron")
+
+
+def guess_gender(c):
+    g = str(c.get("gender") or "").lower()
+    if g in ("man", "male", "m"):
+        return "man"
+    if g in ("woman", "female", "f"):
+        return "woman"
+    words = re.findall(r"[a-z]+", f"{c.get('name', '')} {c.get('id', '')}".lower())
+    return "woman" if any(w in WOMAN_WORDS for w in words) else "man"
+
+
+def guess_age(c):
+    a = str(c.get("age") or "").lower()
+    if a in ("young", "old"):
+        return a
+    words = re.findall(r"[a-z]+", f"{c.get('name', '')} {c.get('id', '')}".lower())
+    return "old" if any(w in OLD_WORDS for w in words) else "young"
+
+
+def _chunks(text, limit=MAX_WORDS_PER_SHOT):
+    """Split narration into pieces of about `limit` words, at sentence ends, then commas, then the middle."""
+    sentences = [x.strip() for x in re.split(r"(?<=[.!?])\s+", text) if x.strip()]
+    pieces = []
+    for sen in sentences:
+        words = sen.split()
+        if len(words) <= limit + 2:
+            pieces.append(sen)
+            continue
+        parts = [p.strip() for p in re.split(r"(?<=[,;:—])\s+", sen) if p.strip()]
+        buf = ""
+        for part in parts:
+            if buf and len((buf + " " + part).split()) > limit + 2:
+                pieces.append(buf)
+                buf = part
+            else:
+                buf = (buf + " " + part).strip()
+        if buf:
+            pieces.append(buf)
+    out = []   # anything still too long: cut in the middle
+    for p in pieces:
+        w = p.split()
+        while len(w) > limit + 4:
+            cut = max(4, len(w) // 2)
+            out.append(" ".join(w[:cut]))
+            w = w[cut:]
+        out.append(" ".join(w))
+    merged = []   # glue tiny leftovers (1-2 words) to the piece before
+    for p in out:
+        if merged and len(p.split()) <= 2 and len((merged[-1] + " " + p).split()) <= limit + 3:
+            merged[-1] += " " + p
+        else:
+            merged.append(p)
+    return merged or [text]
+
+
+CONTINUE_ACTION = {"walk": "idle", "enter": "idle", "turn": "idle", "fall": "lying", "sit": "sit",
+                   "run": "run", "drink": "idle", "point": "point", "hands_up": "hands_up"}
+
+
+def split_long_shots(shots, prop_ids):
+    """One line per beat: long narration becomes several shots with different cameras."""
+    out = []
+    for s in shots:
+        pieces = _chunks(s["narration"]) if s["narration"] else [""]
+        if len(pieces) == 1:
+            out.append(s)
+            continue
+        people = [a["id"] for a in s["characters"] if a["action"] not in ("lying",)] or \
+                 [a["id"] for a in s["characters"]]
+        for k, text in enumerate(pieces):
+            sub = dict(s, narration=text)
+            if k > 0:
+                sub["text"] = ""
+                sub["characters"] = [dict(a, action=CONTINUE_ACTION.get(a["action"], a["action"]))
+                                     for a in s["characters"]]
+                if s["shot"] in ("reveal", "lineup"):
+                    pass  # keep the same framing for the climax / line-up
+                elif k % 2 == 1:
+                    if s.get("focus") in prop_ids:
+                        sub["shot"] = "overhead" if s["shot"] == "closeup" else "closeup"
+                    elif people:
+                        sub["shot"] = "character"
+                        sub["focus"] = people[(k // 2) % len(people)]
+                    else:
+                        sub["shot"] = "dolly"
+                else:
+                    sub["shot"] = "low" if people else "overhead"
+                    if people:
+                        sub["focus"] = people[(k // 2 + 1) % len(people)]
+            out.append(sub)
+    # avoid the same camera twice in a row on the same subject
+    for i in range(1, len(out)):
+        if out[i]["shot"] == out[i - 1]["shot"] == "wide":
+            out[i] = dict(out[i], shot="dolly")
+    return out
+
+
+# ================================================================= casting (Mixamo characters + animations)
+
+ANIM_FILES = ["idle", "walk", "run", "sit", "talk", "point", "drink", "collapse", "nervous", "look", "hands_up",
+              "turn"]
+
+
+def find_animations(assets_dir):
+    d = os.path.join(assets_dir or "", "animations")
+    found = {}
+    if assets_dir and os.path.isdir(d):
+        for f in os.listdir(d):
+            stem, ext = os.path.splitext(f)
+            if ext.lower() == ".fbx":
+                found[stem.lower().strip().replace(" ", "_").replace("-", "_")] = os.path.join(d, f)
+    return found
+
+
+def cast_characters(script, assets_dir):
+    """Give every story character one of the user's rigged models: exact id match first,
+    then by man/woman and young/old in the file name. Only when animations are present."""
+    d = os.path.join(assets_dir or "", "characters")
+    if not assets_dir or not os.path.isdir(d):
+        return {}
+    files = sorted(f for f in os.listdir(d) if os.path.splitext(f)[1].lower() in (".fbx", ".glb", ".gltf", ".blend"))
+    if not files:
+        return {}
+    anims = find_animations(assets_dir)
+    cast, used = {}, set()
+    for c in script["characters"]:
+        hit = next((f for f in files if os.path.splitext(f)[0].lower() == c["id"]), None)
+        if hit:
+            cast[c["id"]] = os.path.join(d, hit)
+            used.add(hit)
+    if "idle" not in anims:
+        return cast   # without animations, rigged models would stand in a T-pose: keep mannequins
+
+    def score(f, c):
+        n = f.lower()
+        words = set(re.findall(r"[a-z]+", n))
+        sc = 0
+        is_woman = bool(words & {"woman", "women", "female", "girl", "lady"})
+        is_man = bool(words & {"man", "men", "male", "boy", "guy"})
+        if c["gender"] == "woman":
+            sc += 4 if is_woman else (-6 if is_man else 0)
+        else:
+            sc += 4 if is_man else (-6 if is_woman else 0)
+        if c["age"] in words:
+            sc += 2
+        if f in used:
+            sc -= 5
+        return sc
+
+    for i, c in enumerate(script["characters"]):
+        if c["id"] in cast:
+            continue
+        ranked = sorted(files, key=lambda f: (-score(f, c), (sum(map(ord, f)) + i) % 97))
+        pick = ranked[0]
+        cast[c["id"]] = os.path.join(d, pick)
+        used.add(pick)
+    return cast
+
+
 def scan_assets(assets_dir):
     out = {}
-    for folder in ("characters", "props", "music"):
+    for folder in ("characters", "props", "music", "animations"):
         d = os.path.join(assets_dir or "", folder)
         names = []
         if assets_dir and os.path.isdir(d):
@@ -523,7 +694,7 @@ def scan_assets(assets_dir):
 def ensure_assets_folder(assets_dir):
     if not assets_dir:
         return
-    for sub in ("characters", "props", "music", "sets"):
+    for sub in ("characters", "props", "music", "sets", "animations"):
         os.makedirs(os.path.join(assets_dir, sub), exist_ok=True)
     readme = os.path.join(assets_dir, "README.txt")
     if not os.path.exists(readme) or "sets/" not in open(readme, encoding="utf-8", errors="ignore").read():
@@ -531,8 +702,11 @@ def ensure_assets_folder(assets_dir):
             f.write(
                 "Reel Studio 3D assets\n=====================\n\n"
                 "Everything here is optional. Anything missing is built from simple shapes.\n\n"
-                "characters/  Your own character models, named by the character id in the script,\n"
-                "             e.g. guard.glb or curator.fbx. Mixamo FBX files with an animation work.\n"
+                "characters/  Rigged characters (Mixamo FBX, T-pose, with skin). Put man/woman and\n"
+                "             young/old in the name (woman_young_casual.fbx) and the app casts them.\n"
+                "             A file named exactly like a character id (guard.fbx) is always used for it.\n"
+                "animations/  Mixamo animations (FBX, without skin, 30 fps; walk/run 'In Place'):\n"
+                "             idle walk run sit talk point drink collapse nervous look hands_up turn .fbx\n"
                 "props/       Prop models named by prop id or prop type, e.g. keycard.glb, painting.glb.\n"
                 "music/       Background music (mp3/wav/m4a/ogg). Put a mood word in the file name\n"
                 "             (tense, dark, mystery, sad, upbeat) and the best match is used.\n\n"
@@ -549,9 +723,10 @@ def ensure_assets_folder(assets_dir):
 def asset_report(script, assets_dir):
     have = scan_assets(assets_dir)
     found, missing = [], []
+    cast = cast_characters(script, assets_dir)
     for c in script["characters"]:
-        hit = next((n for n in have["characters"] if n.lower() in (c["id"], str(c.get("asset") or "").lower())), None)
-        (found if hit else missing).append(f"character '{c['id']}'" + (f" -> {hit}" if hit else " (mannequin)"))
+        hit = os.path.basename(cast[c["id"]]) if c["id"] in cast else None
+        (found if hit else missing).append(f"{c['name']} -> {hit}" if hit else f"{c['name']} (mannequin)")
     for p in script["props"]:
         keys = {p["id"], p["type"], str(p.get("asset") or "").lower()}
         hit = next((n for n in have["props"] if n.lower() in keys), None)
@@ -691,7 +866,53 @@ def build_timeline(script, durations):
 
 # ================================================================= Blender
 
-def run_blender(blender, plan_path, out_dir, mode, assets_dir, extra=None):
+FRAME_MB = 1.3   # a 1080x1920 JPEG frame at quality 95 is usually 0.4-1.2 MB
+
+
+def check_space(folder, frames):
+    os.makedirs(folder, exist_ok=True)
+    need = frames * FRAME_MB * 1024 * 1024 + 600 * 1024 * 1024
+    free = shutil.disk_usage(folder).free
+    if free < need:
+        raise RuntimeError(
+            f"Not enough free disk space to render: about {need / 1024 ** 3:.1f} GB is needed while rendering, "
+            f"but the drive with your reels folder has {free / 1024 ** 3:.1f} GB free. Free up space, or pick a "
+            f"reels folder on another drive (Clips tab, 'Save finished reels to').")
+
+
+def run_blender(blender, plan_path, out_dir, mode, assets_dir, extra=None, frames=0):
+    """Runs Blender; renders that fail part-way are resumed (up to 3 times) from the last good frame."""
+    renders = mode != "preview" and "--build-only" not in (extra or [])
+    if renders and frames:
+        check_space(out_dir, frames)
+    last_err = None
+    for attempt in range(4 if renders else 1):
+        args = list(extra or []) + (["--resume"] if attempt else [])
+        if attempt:
+            # the frame being written when it failed may be half-written: remove it and redo it
+            done = sorted(f for f in os.listdir(out_dir) if f.startswith("f_")) if os.path.isdir(out_dir) else []
+            if done:
+                try:
+                    os.remove(os.path.join(out_dir, done[-1]))
+                except OSError:
+                    pass
+            progress("blender", None, f"Saving a frame failed; trying again from frame {max(1, len(done))} "
+                                      f"(attempt {attempt + 1} of 4)")
+            import time
+            time.sleep(3)
+        try:
+            return _run_blender_once(blender, plan_path, out_dir, mode, assets_dir, args)
+        except RuntimeError as e:
+            last_err = e
+            if not renders or "cannot save" not in str(e).lower() and "can't save" not in str(e).lower():
+                raise
+    raise RuntimeError(
+        str(last_err) + "\n\nBlender couldn't write video frames to your reels folder. Usual causes: the drive "
+        "is full, or antivirus is blocking the folder (Windows Security > Ransomware protection > Controlled "
+        "folder access: allow Blender, or pick a reels folder outside protected folders).")
+
+
+def _run_blender_once(blender, plan_path, out_dir, mode, assets_dir, extra=None):
     if not blender or not os.path.exists(blender):
         raise RuntimeError("Blender wasn't found. In 3D Stories settings, press 'Find Blender' or choose "
                            "blender.exe (Blender 4.2 or newer).")
@@ -737,6 +958,139 @@ def run_blender(blender, plan_path, out_dir, mode, assets_dir, extra=None):
     return result
 
 
+# ================================================================= sound design (synthesised)
+
+SFX_SR = 48000
+
+
+def _noise(n, rng):
+    import numpy as np
+    return rng.standard_normal(n).astype("float32")
+
+
+def _lowpass(x, cutoff_hz):
+    """One-pole low-pass; cutoff can be a number or an array (a sweep)."""
+    import numpy as np
+    c = np.broadcast_to(np.asarray(cutoff_hz, dtype="float32"), x.shape)
+    a = 1 - np.exp(-2 * np.pi * c / SFX_SR)
+    y = np.empty_like(x)
+    acc = 0.0
+    for i in range(len(x)):
+        acc += a[i] * (x[i] - acc)
+        y[i] = acc
+    return y
+
+
+def _db(v):
+    return 10 ** (v / 20)
+
+
+def sfx_whoosh(rng, length=0.38):
+    import numpy as np
+    n = int(length * SFX_SR)
+    t = np.linspace(0, 1, n, dtype="float32")
+    env = np.sin(np.pi * t) ** 2
+    sweep = 400 + 5000 * np.sin(np.pi * t)
+    x = _lowpass(_noise(n, rng), sweep) * env
+    return x / (np.abs(x).max() + 1e-9)
+
+
+def sfx_boom(rng, length=1.6):
+    import numpy as np
+    n = int(length * SFX_SR)
+    t = np.arange(n, dtype="float32") / SFX_SR
+    freq = 35 + 70 * np.exp(-t * 6)
+    phase = 2 * np.pi * np.cumsum(freq) / SFX_SR
+    body = np.sin(phase) * np.exp(-t * 2.2)
+    hit = _lowpass(_noise(n, rng), 1800) * np.exp(-t * 30) * 0.8
+    x = np.tanh((body + hit) * 2.2)
+    return x / (np.abs(x).max() + 1e-9)
+
+
+def sfx_riser(rng, length=2.0):
+    import numpy as np
+    n = int(length * SFX_SR)
+    t = np.linspace(0, 1, n, dtype="float32")
+    freq = 180 + 700 * t ** 2
+    tone = np.sin(2 * np.pi * np.cumsum(freq) / SFX_SR) * 0.4
+    air = _lowpass(_noise(n, rng), 300 + 6000 * t ** 2) * 0.8
+    x = (tone + air) * t ** 2.2
+    return x / (np.abs(x).max() + 1e-9)
+
+
+def sfx_heartbeat(length):
+    import numpy as np
+    n = int(length * SFX_SR)
+    out = np.zeros(n, dtype="float32")
+
+    def thump(strength):
+        m = int(0.16 * SFX_SR)
+        t = np.arange(m, dtype="float32") / SFX_SR
+        return np.sin(2 * np.pi * (55 + 25 * np.exp(-t * 30)) * t) * np.exp(-t * 26) * strength
+
+    beat = 0.82
+    t0 = 0.0
+    while t0 < length:
+        for off, st in ((0.0, 1.0), (0.24, 0.7)):
+            i = int((t0 + off) * SFX_SR)
+            th = thump(st)
+            out[i:i + len(th)] += th[:max(0, n - i)]
+        t0 += beat
+        beat = max(0.55, beat * 0.95)   # speeds up toward the reveal
+    return out / (np.abs(out).max() + 1e-9)
+
+
+def sfx_click(rng):
+    import numpy as np
+    n = int(0.16 * SFX_SR)
+    x = np.zeros(n, dtype="float32")
+    for at in (0.0, 0.07):
+        i = int(at * SFX_SR)
+        m = int(0.025 * SFX_SR)
+        x[i:i + m] += _lowpass(_noise(m, rng), 6000) * np.exp(-np.arange(m) / (0.004 * SFX_SR))
+    return x / (np.abs(x).max() + 1e-9)
+
+
+def reveal_shot(timed, script):
+    """The climax: the last 'reveal' shot, or the last shot that highlights the culprit."""
+    culprit = slug(script.get("culprit")) if script.get("culprit") else None
+    idx = None
+    for i, s in enumerate(timed):
+        if s["shot"] == "reveal" or (culprit and culprit in s.get("highlight", [])):
+            idx = i
+    return idx
+
+
+def build_sfx(timed, total, script, path):
+    import numpy as np
+    rng = np.random.default_rng(7)
+    n = int((total + 1) * SFX_SR)
+    mix = np.zeros(n, dtype="float32")
+
+    def put(sig, at, gain_db):
+        i = max(0, int(at * SFX_SR))
+        seg = sig[:max(0, n - i)] * _db(gain_db)
+        mix[i:i + len(seg)] += seg
+
+    # room tone under everything
+    tone = _lowpass(_noise(n, rng), 180)
+    put(tone / (np.abs(tone).max() + 1e-9), 0, -40)
+    whoosh = [sfx_whoosh(rng) for _ in range(3)]
+    for i, s in enumerate(timed[1:], 1):
+        put(whoosh[i % 3], s["start"] - 0.2, -24)
+        if s.get("highlight") and s["shot"] in ("closeup", "overhead"):
+            put(sfx_click(rng), s["start"] + 0.15, -20)
+    r = reveal_shot(timed, script)
+    if r is not None:
+        at = timed[r]["start"]
+        build = max(1.5, min(6.0, at - timed[max(0, r - 3)]["start"]))
+        put(sfx_heartbeat(build), at - build, -16)
+        put(sfx_riser(rng, min(2.0, at)), max(0, at - min(2.0, at)), -20)
+        put(sfx_boom(rng), at, -7)
+    write_wav(path, np.clip(mix, -1, 1), SFX_SR)
+    return path
+
+
 # ================================================================= captions + final video
 
 def story_ass(words, timed, settings):
@@ -744,10 +1098,18 @@ def story_ass(words, timed, settings):
     cap.setdefault("marginV", 520)
     ass = build_ass(words, cap)
     title_font = settings.get("storyTitleFont") or "Georgia"
-    style = (f"Style: Title,{title_font},104,&H00F2EDE3,&H00F2EDE3,&H00000000,&H64000000,-1,0,0,0,100,100,2,0,1,"
-             f"5,2,8,80,80,300,1\n")
-    ass = ass.replace("\n[Events]", style + "\n[Events]", 1) if "Style: Title" not in ass else ass
+    styles = (f"Style: Title,{title_font},104,&H00F2EDE3,&H00F2EDE3,&H00000000,&H64000000,-1,0,0,0,100,100,2,0,1,"
+              f"5,2,8,80,80,300,1\n"
+              f"Style: Reveal,{title_font},230,&H002A2AF0,&H002A2AF0,&H00000000,&H96000000,-1,0,0,0,100,100,4,0,1,"
+              f"9,5,8,60,60,330,1\n")
+    if "Style: Title" not in ass:
+        ass = ass.replace("\n[Events]", styles + "\n[Events]", 1)
     lines = []
+    rv = settings.get("_reveal")
+    if rv:
+        a, b, name = rv
+        lines.append(f"Dialogue: 2,{ass_time(a + 0.35)},{ass_time(b)},Reveal,,0,0,0,,"
+                     f"{{\\fad(120,200)\\fscx130\\fscy130\\t(0,250,\\fscx100\\fscy100)}}{name.upper()}")
     for s in timed:
         if s.get("text"):
             a, b = s["start"] + 0.1, s["start"] + s["duration"] - 0.1
@@ -786,25 +1148,46 @@ def compose(ffmpeg, work, frames_pattern, narration_wav, music, ass_name, timed,
             a, b = s["start"], s["start"] + s["duration"]
             vf.append(f"hue=s=0:enable='between(t,{a:.2f},{b:.2f})'")
             vf.append(f"curves=preset=lighter:enable='between(t,{a:.2f},{b:.2f})'")
+    rv = settings.get("_reveal")
+    if rv:   # the culprit: red tint over the reveal (after the flash)
+        a, b = rv[0] + 0.3, rv[1]
+        vf.append(f"colorbalance=rs=0.22:rm=0.12:bs=-0.06:bm=-0.04:enable='between(t,{a:.2f},{b:.2f})'")
+        vf.append(f"eq=saturation=0.75:contrast=1.08:enable='between(t,{a:.2f},{b:.2f})'")
     vf.append("vignette=angle=PI/5")
     if settings.get("storyGrain", False):  # off by default: grain makes files huge
         vf.append("noise=alls=5:allf=t")
-    if ass_name:
-        vf.append(f"subtitles={ass_name}")
-    vf.append("format=yuv420p")
-    graph = f"[0:v]{','.join(vf)}[v];"
+    post = ([f"subtitles={ass_name}"] if ass_name else []) + ["format=yuv420p"]
+    if rv:   # white flash on the reveal cut
+        a = rv[0]
+        graph = (f"[0:v]{','.join(vf)}[vp];"
+                 f"color=c=white:s={W}x{H}:r={FPS}:d={total + 1:.2f},format=rgba,"
+                 f"fade=t=out:st={a:.2f}:d=0.35:alpha=1[wf];"
+                 f"[vp][wf]overlay=enable='between(t,{max(0, a - 0.01):.2f},{a + 0.36:.2f})'[vf2];"
+                 f"[vf2]{','.join(post)}[v];")
+    else:
+        graph = f"[0:v]{','.join(vf + post)}[v];"
     cmd = [get_ffmpeg() if not ffmpeg else ffmpeg, "-hide_banner", "-y",
            "-framerate", str(FPS), "-i", frames_pattern, "-i", narration_wav]
+    mixes = []
     if music:
         cmd += ["-stream_loop", "-1", "-i", music]
         vol = float(settings.get("musicVolume", 0.22))
         fade_at = max(0.0, total - 1.5)
         graph += (f"[1:a]aresample=48000,asplit=2[n1][n2];"
                   f"[2:a]aresample=48000,volume={vol},afade=t=in:d=0.8,afade=t=out:st={fade_at:.2f}:d=1.5[m];"
-                  f"[m][n1]sidechaincompress=threshold=0.02:ratio=8:attack=15:release=400[md];"
-                  f"[n2][md]amix=inputs=2:duration=first:dropout_transition=0[a]")
+                  f"[m][n1]sidechaincompress=threshold=0.02:ratio=8:attack=15:release=400[md];")
+        mixes = ["[n2]", "[md]"]
     else:
-        graph += "[1:a]aresample=48000[a]"
+        graph += "[1:a]aresample=48000[n2];"
+        mixes = ["[n2]"]
+    sfx = settings.get("_sfx")
+    if sfx and os.path.exists(sfx):
+        cmd += ["-i", sfx]
+        graph += f"[{2 + (1 if music else 0)}:a]aresample=48000[fx];"
+        mixes.append("[fx]")
+    # amix keeps the balance between voice, music and effects; loudnorm brings it to YouTube's level
+    graph += (f"{''.join(mixes)}amix=inputs={len(mixes)}:duration=first:dropout_transition=0,"
+              f"loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[a]")
     cmd += ["-filter_complex", graph, "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
             "-r", str(FPS), "-c:v", "libx264", "-preset", "medium", "-crf", "18",
             "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
@@ -931,14 +1314,23 @@ def prepare(a, settings, script, work, mode):
     surfaces, hdri, used = ({}, None, [])
     if settings.get("storyTextures", True):
         surfaces, hdri, used = fetch_looks(script, a.models_dir, script["title"], settings.get("storyTextureRes", "1k"))
+    cast = cast_characters(script, a.assets_dir)
+    anims = find_animations(a.assets_dir) if cast else {}
     plan = dict(script, shots=timed, total_frames=int(round(total * FPS)), fx=fx, surfaces=surfaces, hdri=hdri,
+                cast=cast, animations=anims,
                 samples=int(settings.get("storySamples", 48)),
                 resolution_percent=settings.get("storyTestPercent"), samples_override=settings.get("storyTestSamples"))
     plan_path = os.path.join(work, "plan.json")
     with open(plan_path, "w", encoding="utf-8") as f:
         json.dump(plan, f, ensure_ascii=False, indent=1)
+    r = reveal_shot(timed, script)
+    reveal = None
+    if r is not None:
+        culprit = next((c for c in script["characters"] if c["id"] == slug(script.get("culprit"))), None)
+        name = re.sub(r"^(the)\s+", "", (culprit or {}).get("name", ""), flags=re.I) if culprit else ""
+        reveal = [timed[r]["start"], timed[r]["start"] + timed[r]["duration"], name]
     state = {"script": script, "timed": timed, "total": total, "durations": durations, "used": used,
-             "plan": plan_path, "wav": None, "ass": None}
+             "plan": plan_path, "wav": None, "ass": None, "reveal": reveal}
     if mode == "preview":
         return state
 
@@ -959,19 +1351,34 @@ def prepare(a, settings, script, work, mode):
         words = align_with_whisper(wav, words, a.models_dir, settings.get("model", "small"))
     if settings.get("captions", True) and words:
         with open(os.path.join(work, "story.ass"), "w", encoding="utf-8") as f:
-            f.write(story_ass(words, timed, settings))
+            f.write(story_ass(words, timed, dict(settings, _reveal=reveal if settings.get("storyReveal", True)
+                                                  and reveal and reveal[2] else None)))
         state["ass"] = "story.ass"
     with open(os.path.join(work, "state.json"), "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=1)
     return state
 
 
+def frame_pattern(frames_dir):
+    """f_%04d.jpg for new renders; f_%04d.png for anything rendered by older versions."""
+    try:
+        names = os.listdir(frames_dir)
+    except OSError:
+        names = []
+    return "f_%04d.png" if any(n.endswith(".png") for n in names) and not any(
+        n.endswith(".jpg") for n in names) else "f_%04d.jpg"
+
+
 def finish_video(state, work, frames_dir, folder, settings, assets_dir):
     script, timed, total = state["script"], state["timed"], state["total"]
     out_path = unique_path(folder, safe_name(script["title"]), ".mp4")
     music = choose_music(assets_dir, script) if settings.get("storyMusic", True) else None
-    compose(None, work, os.path.join(frames_dir, "f_%04d.png"), state["wav"], music, state.get("ass"), timed, total,
-            out_path, dict(settings, _locations=script["locations"]))
+    extra = {"_locations": script["locations"], "_reveal": state.get("reveal") if settings.get("storyReveal", True) else None}
+    if settings.get("storySfx", True):
+        progress("finish", None, "Adding sound effects")
+        extra["_sfx"] = build_sfx(timed, total, script, os.path.join(work, "sfx.wav"))
+    compose(None, work, os.path.join(frames_dir, frame_pattern(frames_dir)), state["wav"], music, state.get("ass"),
+            timed, total, out_path, dict(settings, **extra))
     used = state.get("used") or []
     with open(os.path.join(folder, "upload_info.txt"), "w", encoding="utf-8") as f:
         f.write(f"TITLE\n{script['youtube_title'] or script['title']}\n\n"
@@ -1024,7 +1431,8 @@ def cmd_make(a):
     frames_dir = os.path.join(a.work_dir, "frames")
     shutil.rmtree(frames_dir, ignore_errors=True)
     progress("blender", None, "Building the 3D scene")
-    run_blender(a.blender, state["plan"], frames_dir, "draft" if mode == "draft" else "final", a.assets_dir)
+    run_blender(a.blender, state["plan"], frames_dir, "draft" if mode == "draft" else "final", a.assets_dir,
+                frames=int(round(state["total"] * FPS)))
     folder = _story_folder(a.out_dir, script["title"])
     out_path = finish_video(state, a.work_dir, frames_dir, folder, settings, a.assets_dir)
     if not settings.get("keepWorkFiles"):
@@ -1055,7 +1463,7 @@ def cmd_render_project(a):
     shutil.rmtree(frames_dir, ignore_errors=True)
     progress("blender", None, "Opening your Blender project")
     run_blender(a.blender, state["plan"], frames_dir, "final", a.assets_dir,
-                extra=["--render-existing", "--blend", blend])
+                extra=["--render-existing", "--blend", blend], frames=int(round(state["total"] * FPS)))
     folder = os.path.dirname(work)
     out_path = finish_video(state, work, frames_dir, folder, settings, a.assets_dir)
     shutil.rmtree(frames_dir, ignore_errors=True)
