@@ -53,6 +53,7 @@
       <nav class="tabs">
         <button class="tab on" data-tab="clips">Clips from links</button>
         <button class="tab" data-tab="story">3D Stories</button>
+        <button class="tab" data-tab="physics">Satisfying</button>
       </nav>
 
       <div id="clipsPanel" class="panel">
@@ -300,6 +301,70 @@
             </label>
           </div>
           <p class="muted small">Captions use your caption settings from the Clips tab. For real characters, put Mixamo characters in <i>characters/</i> (named with man/woman and young/old, e.g. <i>woman_young_casual.fbx</i>) and Mixamo animations in <i>animations/</i> (idle, walk, run, sit, talk, point, drink, collapse, nervous, look, hands_up, turn .fbx). Props go in <i>props/</i>, music in <i>music/</i>. Anything missing is built from simple shapes. To use your own BlenderKit sets: press <b>Make set templates</b>, open one in Blender, dress it, keep the named empties, and save it as <i>sets/office.blend</i> (etc.).</p>
+        </div>
+      </div>
+
+      <div id="physicsPanel" class="panel hidden">
+        <div class="card">
+          <div class="label">Satisfying physics <span class="muted">· real simulations, sound from every collision</span></div>
+          <p class="muted small">The app invents the ideas: dominoes, plinko, marble pours, wrecking balls and stairs, in different shapes and colours. Preview one (4 stills), make it, or reject it to see fewer like it. No Claude or characters needed.</p>
+          <div class="row">
+            <button id="phIdeas" class="gold big">New ideas</button>
+            <select id="phOnly">
+              <option value="">Any kind</option>
+              <option value="dominoes">Dominoes</option>
+              <option value="plinko">Plinko board</option>
+              <option value="pour">Marble pour</option>
+              <option value="smash">Wrecking ball</option>
+              <option value="stairs">Down the stairs</option>
+            </select>
+          </div>
+          <div id="phErr" class="err hidden"></div>
+          <div id="phList" class="ideas"></div>
+          <div class="row hidden" id="phBatch">
+            <button id="phMakeAll" class="gold">Make all picked</button>
+            <span id="phPicked" class="muted small"></span>
+          </div>
+        </div>
+
+        <div class="card settings">
+          <div class="label">Satisfying settings</div>
+          <div class="grid">
+            <label>Quality
+              <select data-key="physicsQuality">
+                <option value="final">Final (sharp, motion blur)</option>
+                <option value="draft">Draft (half size, faster)</option>
+              </select>
+            </label>
+            <label>Text on screen
+              <select data-key="physicsText">
+                <option value="start">Hook, first 3 s</option>
+                <option value="always">Hook, all the time</option>
+                <option value="off">No text</option>
+              </select>
+            </label>
+            <label>Music
+              <select data-key="physicsMusic">
+                <option value="auto">Auto: my calm tracks, else made</option>
+                <option value="generated">Always made by the app</option>
+                <option value="off">No music, only sounds</option>
+              </select>
+            </label>
+            <label>Music volume
+              <select data-key="physicsMusicVolume" data-type="number">
+                <option value="0.15">Quiet</option><option value="0.28">Normal</option><option value="0.45">Loud</option>
+              </select>
+            </label>
+            <label>Longest video
+              <select data-key="physicsMaxSeconds" data-type="number">
+                <option value="30">30 s</option><option value="45">45 s</option><option value="55">55 s</option>
+              </select>
+            </label>
+            <label class="check"><input type="checkbox" data-key="physicsCounter" /> Live counter (dominoes fallen, balls in)</label>
+            <label class="check"><input type="checkbox" data-key="physicsLoop" /> Seamless loop ending</label>
+            <label class="check"><input type="checkbox" data-key="physicsProgress" /> Progress bar</label>
+          </div>
+          <p class="muted small">Uses Blender from 3D Stories settings. Videos are saved in <i>Satisfying Physics</i> inside your reels folder, each with an upload_info.txt (title, description, hashtags). For calm music of your own, put tracks with calm, chill, lofi, relax, ambient or piano in the name in your assets' <i>music/</i> folder.</p>
         </div>
       </div>
     </section>

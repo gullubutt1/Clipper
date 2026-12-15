@@ -1273,7 +1273,7 @@ def check_space(folder, frames):
             f"reels folder on another drive (Clips tab, 'Save finished reels to').")
 
 
-def run_blender(blender, plan_path, out_dir, mode, assets_dir, extra=None, frames=0):
+def run_blender(blender, plan_path, out_dir, mode, assets_dir, extra=None, frames=0, script=None):
     """Runs Blender; renders that fail part-way are resumed (up to 3 times) from the last good frame."""
     renders = mode != "preview" and "--build-only" not in (extra or [])
     if renders and frames:
@@ -1294,7 +1294,7 @@ def run_blender(blender, plan_path, out_dir, mode, assets_dir, extra=None, frame
             import time
             time.sleep(3)
         try:
-            return _run_blender_once(blender, plan_path, out_dir, mode, assets_dir, args)
+            return _run_blender_once(blender, plan_path, out_dir, mode, assets_dir, args, script)
         except RuntimeError as e:
             last_err = e
             if not renders or "cannot save" not in str(e).lower() and "can't save" not in str(e).lower():
@@ -1305,11 +1305,11 @@ def run_blender(blender, plan_path, out_dir, mode, assets_dir, extra=None, frame
         "folder access: allow Blender, or pick a reels folder outside protected folders).")
 
 
-def _run_blender_once(blender, plan_path, out_dir, mode, assets_dir, extra=None):
+def _run_blender_once(blender, plan_path, out_dir, mode, assets_dir, extra=None, script=None):
     if not blender or not os.path.exists(blender):
         raise RuntimeError("Blender wasn't found. In 3D Stories settings, press 'Find Blender' or choose "
                            "blender.exe (Blender 4.2 or newer).")
-    cmd = [blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", BLENDER_SCRIPT, "--",
+    cmd = [blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", script or BLENDER_SCRIPT, "--",
            "--plan", plan_path, "--out", out_dir, "--mode", mode, "--assets", assets_dir or ""] + (extra or [])
     log("Running: " + " ".join(cmd))
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -1347,7 +1347,7 @@ def _run_blender_once(blender, plan_path, out_dir, mode, assets_dir, extra=None)
     th.join(timeout=2)
     if result is None or code != 0:
         detail = error or "\n".join(tail[-12:])
-        raise RuntimeError("Blender couldn't render the story.\n" + detail)
+        raise RuntimeError("Blender couldn't render the video.\n" + detail)
     return result
 
 

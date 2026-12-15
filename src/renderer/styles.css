@@ -199,3 +199,6 @@ h2 { margin: 0; font: 700 24px var(--serif); }
 .mx-item .desc { color: var(--ivory-dim); font-size: 11px; min-height: 2.4em; }
 .mx-item select, .mx-item button { font-size: 11px; padding: 5px 8px; }
 #scriptReport .mx-fix { margin-top: 8px; }
+
+.idea .swatch { display: flex; gap: 4px; margin-top: 6px; }
+.idea .swatch i { width: 22px; height: 10px; border-radius: 3px; display: block; }

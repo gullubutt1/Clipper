@@ -13,8 +13,10 @@ const STORY_STAGES = [
 const PREVIEW_STAGES = [['blender', 'Preview stills']];
 const PROJECT_STAGES = [['voice', 'Voice + captions'], ['blender', 'Build Blender project']];
 const RENDER_PROJECT_STAGES = [['blender', 'Render your project'], ['finish', 'Captions + music']];
+const PHYSICS_STAGES = [['blender', 'Physics + 3D render'], ['finish', 'Sounds + music']];
 const stagesFor = (job) =>
-  job.kind !== 'story' ? STAGES
+  job.kind === 'physics' ? (job.mode === 'preview' ? PREVIEW_STAGES : PHYSICS_STAGES)
+  : job.kind !== 'story' ? STAGES
   : job.mode === 'preview' ? PREVIEW_STAGES
   : job.mode === 'project' ? PROJECT_STAGES
   : job.mode === 'render-project' ? RENDER_PROJECT_STAGES
@@ -206,6 +208,16 @@ function renderJob(job) {
     };
     actions.append(open, render);
   }
+  if (job.status === 'done' && job.stills && job.kind === 'physics' && job.idea) {
+    const b = document.createElement('button');
+    b.className = 'gold small-btn';
+    b.textContent = 'Make full video';
+    b.onclick = async () => {
+      const res = await window.api.physics.make([job.idea], settings.physicsQuality);
+      if (!res.ok) alert(res.error);
+    };
+    actions.appendChild(b);
+  }
   if (job.status === 'done' && job.stills && job.scriptFile) {
     const b = document.createElement('button');
     b.className = 'gold small-btn';
@@ -298,7 +310,9 @@ document.querySelectorAll('.tab').forEach((t) =>
     document.querySelectorAll('.tab').forEach((x) => x.classList.toggle('on', x === t));
     $('#clipsPanel').classList.toggle('hidden', t.dataset.tab !== 'clips');
     $('#storyPanel').classList.toggle('hidden', t.dataset.tab !== 'story');
-    if (t.dataset.tab === 'story' && !settings.blenderPath) findBlender(true);
+    $('#physicsPanel').classList.toggle('hidden', t.dataset.tab !== 'physics');
+    if (['story', 'physics'].includes(t.dataset.tab) && !settings.blenderPath) findBlender(true);
+    if (t.dataset.tab === 'physics' && !ph.ideas.length) phNewIdeas();
   })
 );
 
@@ -629,3 +643,78 @@ $('#mxQuery').addEventListener('keydown', (e) => { if (e.key === 'Enter') mxSear
 $('#mxNext').addEventListener('click', () => mxSearch(mx.page + 1));
 window.api.mixamo.onProgress((p) => { $('#mxProgress').textContent = p.message || ''; });
 mxStatus();
+
+
+// ------------------------------------------------------------------ satisfying physics
+
+const ph = { ideas: [] };
+const PAL = { candy: ['#ff8fab', '#ffd6a5', '#9bf6ff', '#bdb2ff'], rainbow: ['#ff595e', '#ffca3a', '#8ac926', '#1982c4', '#6a4c93'],
+  ocean: ['#03045e', '#0077b6', '#00b4d8', '#caf0f8'], sunset: ['#ffbe0b', '#fb5607', '#ff006e', '#8338ec'],
+  mint: ['#2d6a4f', '#52b788', '#b7e4c7'], noir: ['#f8f9fa', '#adb5bd', '#e9c46a'], gold: ['#b8860b', '#f1c232', '#fff3c4'],
+  neon: ['#ff00e5', '#7b2ff7', '#00e0ff', '#00ffa3'] };
+
+async function phNewIdeas() {
+  $('#phErr').classList.add('hidden');
+  $('#phList').innerHTML = '<div class="muted small">Thinking up ideas…</div>';
+  const r = await window.api.physics.ideas($('#phOnly').value);
+  if (!r.ok) { showErr('#phErr', r.error); $('#phList').innerHTML = ''; return; }
+  ph.ideas = r.ideas.map((i) => ({ ...i, picked: false }));
+  phRender();
+}
+
+function phRender() {
+  const box = $('#phList');
+  box.innerHTML = '';
+  for (const idea of ph.ideas) {
+    const el = document.createElement('div');
+    el.className = 'idea' + (idea.rejected ? ' rejected' : '');
+    const sw = (PAL[idea.palette] || []).map((c) => `<i data-c="${c}"></i>`).join('');
+    el.innerHTML = `<h3>${esc(idea.title)}</h3>
+      <p><b>${esc(idea.label)}</b> · about ${idea.est} s · on screen: “${esc(idea.hook)}”</p>
+      <div class="swatch">${sw}</div>
+      <div class="btns">
+        <button class="ghost small-btn" data-a="preview">Preview</button>
+        <button class="gold small-btn" data-a="make">Make video</button>
+        <button class="ghost small-btn" data-a="reject">${idea.rejected ? 'Rejected' : 'Not for me'}</button>
+        <label class="pick"><input type="checkbox" ${idea.picked ? 'checked' : ''}/> Pick</label>
+      </div>`;
+    el.querySelectorAll('.swatch i').forEach((i) => { i.style.background = i.dataset.c; });
+    el.querySelector('[data-a=preview]').onclick = () => phMake([idea], 'preview');
+    el.querySelector('[data-a=make]').onclick = async (e) => {
+      window.api.physics.record(idea, 'accepted');
+      e.target.textContent = 'Added to queue ✓';
+      e.target.disabled = true;
+      phMake([idea], settings.physicsQuality || 'final');
+    };
+    el.querySelector('[data-a=reject]').onclick = () => {
+      if (idea.rejected) return;
+      idea.rejected = true;
+      idea.picked = false;
+      window.api.physics.record(idea, 'rejected');
+      phRender();
+    };
+    el.querySelector('.pick input').onchange = (e) => { idea.picked = e.target.checked; phBatchRow(); };
+    box.appendChild(el);
+  }
+  phBatchRow();
+}
+
+function phBatchRow() {
+  const n = ph.ideas.filter((i) => i.picked).length;
+  $('#phBatch').classList.toggle('hidden', n === 0);
+  $('#phPicked').textContent = n ? `${n} picked` : '';
+}
+
+async function phMake(list, mode) {
+  const res = await window.api.physics.make(list, mode);
+  if (!res.ok) showErr('#phErr', res.error);
+}
+
+$('#phIdeas').addEventListener('click', phNewIdeas);
+$('#phMakeAll').addEventListener('click', () => {
+  const list = ph.ideas.filter((i) => i.picked);
+  list.forEach((i) => window.api.physics.record(i, 'accepted'));
+  phMake(list, settings.physicsQuality || 'final');
+  list.forEach((i) => { i.picked = false; });
+  phRender();
+});
