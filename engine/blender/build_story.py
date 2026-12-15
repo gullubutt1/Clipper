@@ -1753,14 +1753,28 @@ def animate(rig, action, f0, f1, place, cam_pos, target_pos, chair, door):
 # ----------------------------------------------------------------- Mixamo actors (rigged characters + animations)
 
 ANIM_CACHE = {}
-LOOPING = {"idle", "walk", "run", "talk", "nervous", "look", "sit"}
-ACTION_TO_ANIM = {
-    "idle": "idle", "stand": "idle", "nervous": "nervous", "walk": "walk", "enter": "walk", "run": "run",
-    "exit": "run", "leave": "run", "point": "point", "look": "look", "talk": "talk", "sit": "sit",
-    "turn": "idle", "fall": "collapse", "lying": "collapse", "body": "collapse", "unconscious": "collapse",
-    "crouch": "nervous", "hands_up": "hands_up", "drink": "drink",
-    "open_door": "point", "lock_door": "point", "knock": "talk",
+LOOPING = {"idle", "walk", "run", "talk", "nervous", "look", "sit", "sneak", "phone", "type", "cry", "angry",
+           "think"}
+# action -> animations, best first (story.py sends the same table in the plan)
+ACTION_ANIMS = {
+    "idle": ["idle"], "nervous": ["nervous", "look", "idle"], "walk": ["walk"], "run": ["run", "walk"],
+    "point": ["point", "talk", "idle"], "look": ["look", "idle"], "talk": ["talk", "point", "idle"],
+    "sit": ["sit"], "turn": ["turn", "idle"], "fall": ["collapse"], "lying": ["collapse"],
+    "crouch": ["sneak", "nervous", "idle"], "hands_up": ["hands_up", "nervous", "idle"],
+    "drink": ["drink", "idle"], "open_door": ["open_door", "pickup", "point", "idle"],
+    "lock_door": ["open_door", "pickup", "point", "idle"], "knock": ["knock", "point", "idle"],
+    "pickup": ["pickup", "point", "idle"], "phone": ["phone", "talk", "idle"], "type": ["type", "sit", "idle"],
+    "sneak": ["sneak", "walk"], "cry": ["cry", "nervous", "idle"], "angry": ["angry", "talk", "point", "idle"],
+    "think": ["think", "look", "idle"],
 }
+
+
+def anim_for(action):
+    """The first animation of this action's list that was loaded; idle when none."""
+    for k in ACTION_ANIMS.get(action, ["idle"]):
+        if ANIM_CACHE.get(k):
+            return k
+    return "idle"
 
 
 def action_fcurves(action):
@@ -1859,6 +1873,8 @@ class Actor:
 
     def strip(self, _track, anim, a, b, hold=False, last_frame=False):
         """Each piece of animation goes on its own NLA track (newer tracks win where they overlap)."""
+        if not ANIM_CACHE.get(anim):
+            anim = anim_for(anim) if anim in ACTION_ANIMS else "idle"
         entry = ANIM_CACHE.get(anim) or ANIM_CACHE.get("idle")
         if not entry or b < a:
             return None
@@ -1906,8 +1922,10 @@ class Actor:
             R.keyframe_insert("rotation_euler", frame=frame)
             set_interp("BEZIER")
 
-        anim = ACTION_TO_ANIM.get(action, "idle")
-        if action in ("walk", "enter"):
+        anim = anim_for(action)
+        if action == "sit" and chair is None:
+            anim = "idle"   # nothing to sit on here: stand, never sit in mid-air
+        if action in ("walk", "enter", "sneak"):
             start = door if door is not None else place + Vector((-3.0, 0.6, 0))
             mid = f0 + int(dur * 0.6)
             walk_len = 1.35 * (mid - f0) / FPS             # walking speed ~1.35 m/s
@@ -1919,14 +1937,14 @@ class Actor:
             put(f0, start, heading, "LINEAR")
             put(mid, place, heading, "LINEAR")
             put(min(f1, mid + 8), place, facing)
-            self.strip(track, "walk", f0, mid)
+            self.strip(track, anim_for("sneak") if action == "sneak" else "walk", f0, mid)
             self.strip(track, "idle", mid + 1, f1)
         elif action in ("run", "exit", "leave"):
             end = door if door is not None else place + Vector((-3.5, 0, 0))
             heading = face_angle(end.x - place.x, end.y - place.y)
             put(f0, place, heading, "LINEAR")
             put(f1 - 1, end, heading, "LINEAR")
-            self.strip(track, "run", f0, f1)
+            self.strip(track, anim_for("run"), f0, f1)
         elif action == "sit" and chair is not None:
             put(f0, Vector((chair[0], chair[1], 0)), chair[2])
             self.strip(track, "sit", f0, f1)
@@ -1941,7 +1959,7 @@ class Actor:
         elif action == "fall":
             hit = f0 + max(6, int(dur * 0.3))
             put(f0, place, facing)
-            self.strip(track, "nervous" if "nervous" in ANIM_CACHE else "idle", f0, hit - 1)
+            self.strip(track, anim_for("nervous"), f0, hit - 1)
             self.strip(track, "collapse", hit, f1, hold=True)
         elif action in ("lying", "body", "unconscious"):
             put(f0, place, facing)
@@ -2290,6 +2308,8 @@ def build(plan, assets_dir):
     char_specs = {c["id"]: c for c in plan.get("characters", [])}
     actors = {}
     anims = plan.get("animations") or {}
+    if plan.get("action_anims"):
+        ACTION_ANIMS.update(plan["action_anims"])
     if plan.get("cast") and "idle" in anims:
         for name, path in anims.items():
             if os.path.exists(path):

@@ -188,3 +188,5 @@ h2 { margin: 0; font: 700 24px var(--serif); }
 .row.tight { margin: -4px 0 12px; align-items: center; }
 
 .idea .pick { margin-left: auto; font-size: 12px; color: var(--ivory-dim); display: flex; align-items: center; gap: 6px; }
+
+#scriptReport .acts { display: block; font-style: normal; font-size: 11px; opacity: .65; margin-top: 2px; }

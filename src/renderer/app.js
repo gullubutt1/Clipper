@@ -465,14 +465,21 @@ $('#checkScript').addEventListener('click', async () => {
     <h4>${esc(res.script.title)}</h4>
     <div>${r.shots} shots · ${r.words} words · about ${r.seconds} seconds</div>
     ${(res.warnings || []).map((w) => `<div class="warn">⚠ ${esc(w)}</div>`).join('')}
-    <ol>${res.script.shots.map((s) => `<li><span>${esc(s.shot)}</span>${esc(s.narration || '(no narration)')}</li>`).join('')}</ol>
-    <div class="assets">Your models used: ${a.found.length ? esc(a.found.join(', ')) : 'none'}<br/>
+    <ol>${res.script.shots.map((s) => `<li><span>${esc(s.shot)}</span>${esc(s.narration || '(no narration)')}${
+      (s.characters || []).length ? `<em class="acts">${s.characters.map((c) => esc(`${nameOf(res.script, c.id)}: ${c.action.replace('_', ' ')}`)).join(' · ')}</em>` : ''}</li>`).join('')}</ol>
+    ${(a.notes || []).map((n) => `<div class="warn">⚠ ${esc(n)}</div>`).join('')}
+    <div class="assets">Cast: ${a.found.length ? esc(a.found.join(', ')) : 'mannequins only'}<br/>
     Built from shapes: ${esc(a.builtin.join(', ') || 'nothing')}<br/>
     Music: ${settings.storyMusic ? (a.music.length ? esc(a.music.join(', ')) : 'none in your music folder') : 'off'}</div>`;
   $('#scriptReport').classList.remove('hidden');
   $('#makeRow').classList.remove('hidden');
   $('#projectRow').classList.remove('hidden');
 });
+
+function nameOf(script, id) {
+  const c = (script.characters || []).find((x) => x.id === id);
+  return c ? c.name : id;
+}
 
 async function queueStory(mode) {
   if (!story.scriptFile) return;

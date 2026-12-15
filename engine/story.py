@@ -54,7 +54,8 @@ PROP_TYPES = ["key", "keycard", "phone", "letter", "receipt", "photo", "glass", 
 PROP_PLACES = ["table", "floor", "wall", "shelf", "pedestal", "counter"]
 SHOT_TYPES = ["establishing", "wide", "closeup", "character", "reveal", "overhead", "dolly", "lineup", "low"]
 ACTIONS = ["idle", "nervous", "walk", "run", "point", "look", "talk", "sit", "turn", "fall", "lying",
-           "crouch", "hands_up", "drink", "open_door", "lock_door", "knock"]
+           "crouch", "hands_up", "drink", "open_door", "lock_door", "knock", "pickup", "phone", "type", "sneak",
+           "cry", "angry", "think"]
 # Parts of each set the camera can focus on (in addition to props and characters).
 FEATURES = {
     "apartment": ["door", "window", "sofa", "table", "lamp"],
@@ -330,6 +331,20 @@ def script_prompt(idea, assets, loop=True):
         if names:
             asset_lines.append(f"- {folder}: {', '.join(names)}")
     asset_text = "\n".join(asset_lines) or "- (none — everything is built from simple shapes, that's fine)"
+    anims = set(assets.get("animations") or [])
+    acts = available_actions({k: 1 for k in anims}) if "idle" in anims else list(ACTIONS)
+    if assets.get("characters"):
+        asset_text += (
+            "\n\nCASTING: give every character a \"model\": the name of the character model above (without the part"
+            "\nin brackets) that plays them. A woman's part only to a woman's model, a man's only to a man's, and"
+            "\neach model plays ONE person only. Pick the one whose name fits best (old/young, police, maid...)."
+            "\nIf no model fits a character, leave \"model\" out: they become a plain mannequin."
+            "\nGive the most important people (the culprit, the victim, the main suspect) the models first.")
+    if "idle" in anims:
+        asset_text += (
+            f"\n\nANIMATIONS: real characters can only do these actions: {', '.join(acts)}."
+            "\nPick the action that matches what the narration says that person does in that shot. Someone who is"
+            "\nonly being talked about stands (idle) or looks nervous; someone who speaks a line uses talk.")
     LOOP_RULE_TXT = LOOP_RULE if loop else ""
     return f"""Write the full shot-by-shot script for this minimalist 3D crime-mystery YouTube Short.
 
@@ -362,10 +377,12 @@ THE BUILDING BLOCKS (use only these exact words)
   subject), tilt (from the floor up to the subject), crane_down / crane_up (rise or descend), truck (slide
   sideways), spin (overhead rotation), follow (track someone walking), static
 - Character actions: {", ".join(ACTIONS)}
-  walk = enters from the door to their place; run = leaves through the door; turn = starts with their back to
-  us and turns around; lying = lies on the floor (a victim); fall = collapses during the shot; drink = drinks
-  from a glass; open_door / lock_door / knock = the character goes to the door and the door swings open or
-  shut; point/look/talk aim at "target"
+  walk = enters from the door to their place; run = leaves through the door; sneak = creeps in quietly;
+  turn = starts with their back to us and turns around; lying = lies on the floor (a victim); fall = collapses
+  during the shot; drink = drinks from a glass; open_door / lock_door / knock = the character goes to the door
+  and the door swings open or shut; pickup = picks something up (place them at the prop); phone = on a phone
+  call; type = typing at a desk; sit = sits on a chair or sofa; cry, angry, think = shows that feeling;
+  point/look/talk aim at "target"
 - Character places: {", ".join(PLACES)}, or the id of a prop in that location (they stand next to it)
 - Character look: color and pants from [{", ".join(COLORS)}], skin from [{", ".join(SKINS)}],
   accessory from [{", ".join(ACCESSORIES)}], build slim/average/broad, height 1.55–1.95.
@@ -406,7 +423,7 @@ Reply with ONLY this JSON in one code block:
  "culprit": "character id",
  "twist_explained": "one or two sentences",
  "characters": [
-  {{"id": "guard", "name": "The night guard", "gender": "man", "age": "old", "color": "navy",
+  {{"id": "guard", "name": "The night guard", "gender": "man", "age": "old", "model": "(a model name, or leave out)", "color": "navy",
     "pants": "charcoal", "skin": "medium", "accessory": "cap", "build": "broad", "height": 1.85}}
  ],
  "locations": [{{"id": "gallery", "type": "museum", "mood": "alarm", "weather": "rain"}}],
@@ -478,6 +495,7 @@ def normalize_script(data):
             "accessory": pick(c.get("accessory"), ACCESSORIES, "none"),
             "build": pick(c.get("build"), ["slim", "average", "broad"], "average"),
             "height": height, "asset": c.get("asset"),
+            "model": str(c.get("model") or "").strip()[:80] or None,
             "gender": guess_gender(c), "age": guess_age(c),
         })
     char_ids = {c["id"] for c in chars}
@@ -580,6 +598,12 @@ def normalize_script(data):
             "tag": bool(s.get("tag")),
             "lines": clean_lines(s.get("lines"), char_ids),
         })
+    for sh in shots:   # do what the narration says they do
+        infer_actions(sh, chars, props)
+        lt = next((l["type"] for l in locs if l["id"] == sh["location"]), "apartment")
+        if not sh["focus"] and sh["shot"] != "lineup" and "door" in FEATURES.get(lt, []) \
+                and any(a["action"] in ("open_door", "lock_door", "knock") for a in sh["characters"]):
+            sh["focus"] = "door"
     for sh in shots:   # whoever speaks in a shot talks on screen
         speakers = {ln["by"] for ln in sh["lines"]}
         for a in sh["characters"]:
@@ -600,6 +624,77 @@ def normalize_script(data):
     return script, warnings
 
 
+# What the narration says someone does -> the action that shows it. Checked in order.
+VERB_ACTIONS = [
+    ("lock_door", r"\block(?:s|ed|ing)?\b"),
+    ("open_door", r"\bopen(?:s|ed|ing)? (?:the |her |his |a )?(?:front |back )?door\b|\bunlock(?:s|ed|ing)?\b"),
+    ("knock", r"\bknock(?:s|ed|ing)?\b"),
+    ("fall", r"\b(?:collaps(?:e|es|ed|ing)|fell|falls|faint(?:s|ed)?|dropped dead|slumped)\b"),
+    ("drink", r"\b(?:dr[ai]nk(?:s|ing)?|drunk|sip(?:s|ped|ping)?|toast(?:s|ed)?)\b"),
+    ("phone", r"\b(?:call(?:s|ed|ing)?|phon(?:e|es|ed|ing)|dial(?:s|ed|led)?)\b"),
+    ("type", r"\b(?:typ(?:e|es|ed|ing)|emailed|texted)\b"),
+    ("pickup", r"\b(?:pick(?:s|ed)? up|grab(?:s|bed)?|took the|takes the|picked)\b"),
+    ("sneak", r"\b(?:sneak(?:s|ed)?|snuck|crept|creeps|tiptoe(?:s|d)?)\b"),
+    ("run", r"\b(?:ran|runs|fled|flees|rushed|rushes|escaped|bolted|raced)\b"),
+    ("walk", r"\b(?:walk(?:s|ed)? in|entered|enters|came in|comes in|arrived|arrives|stepped in|walked)\b"),
+    ("sit", r"\b(?:sat|sits|sitting|seated)\b"),
+    ("point", r"\b(?:point(?:s|ed|ing)?|accus(?:e|es|ed))\b"),
+    ("cry", r"\b(?:cri(?:es|ed)|crying|sobb(?:ed|ing)|wept|weeps|tears)\b"),
+    ("angry", r"\b(?:shout(?:s|ed)?|yell(?:s|ed)?|scream(?:s|ed)?|furious|argu(?:e|es|ed)|slammed)\b"),
+    ("hands_up", r"\b(?:arrested|surrender(?:s|ed)?|hands up|cuffed)\b"),
+    ("talk", r"\b(?:said|says|told|tells|claimed|claims|insisted|insists|swore|swears|explained|admitted|lied)\b"),
+    ("nervous", r"\b(?:nervous(?:ly)?|sweat(?:ing|ed)?|shaking|trembl(?:ed|ing)|fidget(?:ed|ing)?)\b"),
+    ("look", r"\b(?:look(?:s|ed)? (?:at|around|for)|stared|stares|search(?:es|ed)|watched|noticed)\b"),
+    ("think", r"\b(?:thought|wondered|realised|realized|remembered)\b"),
+]
+GENERIC_ACTIONS = {"idle", "nervous", "look", "talk"}
+PRONOUNS = {"woman": r"\b(?:she|her)\b", "man": r"\b(?:he|him|his)\b"}
+
+
+def infer_actions(shot, chars, props):
+    """When the script gave someone a generic action (idle, look...) but the narration says what that person
+    does ("Mrs. Hale locked her door"), use the action that shows it. Only the person the sentence is about."""
+    text = shot["narration"].lower()
+    if not text or not shot["characters"]:
+        return
+    byid = {c["id"]: c for c in chars}
+    people = [a for a in shot["characters"] if a["action"] != "lying"]
+    if not people:
+        return
+
+    def mention(a):
+        c = byid.get(a["id"], {})
+        names = {a["id"].replace("_", " ")} | {w for w in re.findall(r"[a-z]+", c.get("name", "").lower())
+                                               if len(w) > 2 and w not in ("the", "mrs", "miss", "and")}
+        hits = [m.start() for n in names for m in re.finditer(r"\b" + re.escape(n) + r"\b", text)]
+        return min(hits) if hits else None
+
+    for act, rx in VERB_ACTIONS:
+        m = re.search(rx, text)
+        if not m:
+            continue
+        # who does it: the named person closest before the verb; else the only person whose pronoun fits
+        before = [(mention(a), a) for a in people]
+        before = [(pos, a) for pos, a in before if pos is not None and pos < m.start()]
+        if before:
+            who = max(before, key=lambda x: x[0])[1]
+        elif len(people) == 1 and not any(mention({"id": c["id"]}) is not None and mention({"id": c["id"]}) < m.start()
+                                          for c in chars if c["id"] != people[0]["id"]):
+            who = people[0]   # the only person on screen, and the sentence names nobody else before the verb
+        else:
+            continue
+        if who["action"] not in GENERIC_ACTIONS or who["action"] == act:
+            return
+        if act == "talk" and who["action"] != "idle":
+            return
+        if act == "pickup":
+            here = [p["id"] for p in props if p["location"] == shot["location"]]
+            if shot.get("focus") in here:
+                who["place"] = shot["focus"]
+        who["action"] = act
+        return
+
+
 WOMAN_WORDS = ("woman", "wife", "mother", "daughter", "maid", "lady", "girl", "sister", "aunt", "actress",
                "widow", "queen", "mrs", "miss", "she", "her", "niece", "grandmother", "bride", "waitress", "heiress")
 OLD_WORDS = ("old", "elderly", "grand", "retired", "senior", "aged", "widow", "uncle", "aunt", "father", "mother",
@@ -607,6 +702,11 @@ OLD_WORDS = ("old", "elderly", "grand", "retired", "senior", "aged", "widow", "u
 
 
 def guess_gender(c):
+    title = re.findall(r"[a-z]+", str(c.get("name") or "").lower())[:2]
+    if any(w in ("mrs", "miss", "ms", "madam", "lady", "mother", "grandma", "aunt") for w in title):
+        return "woman"
+    if any(w in ("mr", "sir", "lord", "father", "grandpa", "uncle") for w in title):
+        return "man"
     g = str(c.get("gender") or "").lower()
     if g in ("man", "male", "m"):
         return "man"
@@ -728,62 +828,206 @@ def split_long_shots(shots, prop_ids):
 # ================================================================= casting (Mixamo characters + animations)
 
 ANIM_FILES = ["idle", "walk", "run", "sit", "talk", "point", "drink", "collapse", "nervous", "look", "hands_up",
-              "turn"]
+              "turn", "open_door", "knock", "pickup", "phone", "type", "sneak", "cry", "angry", "think"]
+
+# Mixamo's own file names (e.g. "Standing Idle.fbx", "Talking On Phone.fbx") -> the animation they play.
+# Checked in order, so the more specific names come first.
+ANIM_SYNONYMS = [
+    ("phone", ("phone", "cell", "calling")),
+    ("open_door", ("opening", "open door", "door open", "opendoor", "open_door")),
+    ("knock", ("knock",)),
+    ("type", ("typing", "type", "keyboard", "computer")),
+    ("pickup", ("picking up", "pick up", "pickup", "pick_up", "grab", "picking")),
+    ("drink", ("drink", "sip")),
+    ("sit", ("sitting", "sit", "seated", "chair")),
+    ("collapse", ("dying", "death", "die", "collapse", "falling", "fall", "knocked out", "faint", "shot")),
+    ("hands_up", ("surrender", "hands up", "hands_up", "arrest")),
+    ("nervous", ("nervously", "nervous", "anxious", "worried", "scared", "afraid")),
+    ("cry", ("crying", "cry", "sad", "sobbing", "upset")),
+    ("angry", ("angry", "furious", "mad", "yelling", "shouting", "arguing")),
+    ("think", ("thinking", "think", "ponder", "thoughtful")),
+    ("point", ("pointing", "point", "gesture")),
+    ("talk", ("talking", "talk", "speaking", "conversation", "explain")),
+    ("look", ("looking", "look", "searching", "search")),
+    ("turn", ("turn",)),
+    ("sneak", ("sneak", "creep", "tiptoe", "crouched walk", "crouch walk")),
+    ("run", ("running", "run", "jog", "sprint")),
+    ("walk", ("walking", "walk")),
+    ("idle", ("idle", "standing", "stand", "breathing", "waiting")),
+]
+
+
+def anim_key(stem):
+    """Which animation a file is, from its name: exact names first, then Mixamo's own wording."""
+    n = re.sub(r"[_\-]+", " ", stem.lower()).strip()
+    n = re.sub(r"\s*\(\d+\)$", "", n)          # "Walking (1)"
+    exact = n.replace(" ", "_")
+    if exact in ANIM_FILES:
+        return exact
+    for key, words in ANIM_SYNONYMS:
+        if any(re.search(r"(^|\s)" + re.escape(w) + r"($|\s|ing|s)", n) or w.replace(" ", "") == n.replace(" ", "")
+               for w in words):
+            return key
+    return None
 
 
 def find_animations(assets_dir):
+    """animations/*.fbx -> {key: path}. Files with Mixamo's own names are recognised too; the first file
+    for each key wins (exact names like walk.fbx before others)."""
     d = os.path.join(assets_dir or "", "animations")
     found = {}
     if assets_dir and os.path.isdir(d):
-        for f in os.listdir(d):
-            stem, ext = os.path.splitext(f)
-            if ext.lower() == ".fbx":
-                found[stem.lower().strip().replace(" ", "_").replace("-", "_")] = os.path.join(d, f)
+        files = sorted(f for f in os.listdir(d) if os.path.splitext(f)[1].lower() == ".fbx")
+        files.sort(key=lambda f: 0 if os.path.splitext(f)[0].lower().replace(" ", "_") in ANIM_FILES else 1)
+        for f in files:
+            key = anim_key(os.path.splitext(f)[0])
+            if key and key not in found:
+                found[key] = os.path.join(d, f)
     return found
 
 
-def cast_characters(script, assets_dir):
-    """Give every story character one of the user's rigged models: exact id match first,
-    then by man/woman and young/old in the file name. Only when animations are present."""
+MIXAMO_NAMES = {"idle": "Standing Idle", "walk": "Walking", "run": "Running", "sit": "Sitting Idle",
+                "talk": "Talking", "point": "Pointing", "drink": "Drinking", "collapse": "Dying",
+                "nervous": "Nervous Look Around", "look": "Looking Around", "hands_up": "Surrender",
+                "turn": "Turn", "open_door": "Opening", "knock": "Knocking", "pickup": "Picking Up",
+                "phone": "Talking On Phone", "type": "Typing", "sneak": "Sneak Walk", "cry": "Crying",
+                "angry": "Angry", "think": "Thinking"}
+
+
+# The animation each script action plays, best first. The first one the user has is used.
+ACTION_ANIMS = {
+    "idle": ["idle"], "nervous": ["nervous", "look", "idle"], "walk": ["walk"], "run": ["run", "walk"],
+    "point": ["point", "talk", "idle"], "look": ["look", "idle"], "talk": ["talk", "point", "idle"],
+    "sit": ["sit"], "turn": ["turn", "idle"], "fall": ["collapse"], "lying": ["collapse"],
+    "crouch": ["sneak", "nervous", "idle"], "hands_up": ["hands_up", "nervous", "idle"],
+    "drink": ["drink", "idle"], "open_door": ["open_door", "pickup", "point", "idle"],
+    "lock_door": ["open_door", "pickup", "point", "idle"], "knock": ["knock", "point", "idle"],
+    "pickup": ["pickup", "point", "idle"], "phone": ["phone", "talk", "idle"], "type": ["type", "sit", "idle"],
+    "sneak": ["sneak", "walk"], "cry": ["cry", "nervous", "idle"], "angry": ["angry", "talk", "point", "idle"],
+    "think": ["think", "look", "idle"],
+}
+
+
+def available_actions(anims):
+    """Actions that have a real animation for them (not just the standing fallback)."""
+    if "idle" not in anims:
+        return list(ACTIONS)
+    out = []
+    for a in ACTIONS:
+        chain = ACTION_ANIMS.get(a, ["idle"])
+        if any(k in anims for k in chain if k != "idle" or a == "idle"):
+            out.append(a)
+    return out
+
+
+# ---- who is who: tags read from a character file's name
+MODEL_WOMAN = {"woman", "women", "female", "girl", "lady", "mrs", "miss", "ms", "wife", "mother", "mom", "maid",
+               "waitress", "actress", "queen", "she", "her", "gal", "grandma", "granny", "aunt", "sister", "bride"}
+MODEL_MAN = {"man", "men", "male", "boy", "guy", "mr", "husband", "father", "dad", "butler", "waiter", "king",
+             "he", "him", "grandpa", "uncle", "brother", "groom", "gentleman", "sir"}
+MODEL_OLD = {"old", "elderly", "senior", "aged", "grandma", "granny", "grandpa", "grandfather", "grandmother",
+             "retired", "grey", "gray"}
+MODEL_YOUNG = {"young", "teen", "teenager", "kid", "student", "girl", "boy", "youth"}
+
+
+def model_tags(stem):
+    words = set(re.findall(r"[a-z]+", re.sub(r"([a-z])([A-Z])", r"\1 \2", stem).lower()))
+    gender = "woman" if words & MODEL_WOMAN and not words & MODEL_MAN else \
+        "man" if words & MODEL_MAN and not words & MODEL_WOMAN else None
+    age = "old" if words & MODEL_OLD else "young" if words & MODEL_YOUNG else None
+    return {"gender": gender, "age": age, "words": words}
+
+
+def character_models(assets_dir):
     d = os.path.join(assets_dir or "", "characters")
     if not assets_dir or not os.path.isdir(d):
-        return {}
-    files = sorted(f for f in os.listdir(d) if os.path.splitext(f)[1].lower() in (".fbx", ".glb", ".gltf", ".blend"))
+        return []
+    return sorted(f for f in os.listdir(d) if os.path.splitext(f)[1].lower() in (".fbx", ".glb", ".gltf", ".blend"))
+
+
+def describe_models(assets_dir):
+    """'man_Bold (man)', 'Detective_Woman (woman)', 'Grandpa (man, old)' for the script prompt."""
+    out = []
+    for f in character_models(assets_dir):
+        stem = os.path.splitext(f)[0]
+        t = model_tags(stem)
+        info = ", ".join(x for x in (t["gender"] or "man or woman: not in the name", t["age"]) if x)
+        out.append(f"{stem} ({info})")
+    return out
+
+
+def cast_characters(script, assets_dir, notes=None):
+    """Give every story character one of the user's rigged models.
+    1. A file named exactly like the character id (hale.fbx) is always that character.
+    2. The model the script chose for them ("model": "Detective_Woman"), if it exists and isn't the wrong sex.
+    3. The best match by man/woman, young/old and the other words in the file name (police, maid, suit...).
+    Never a man's model for a woman (or the other way round), and never one model for two characters:
+    then that character stays a plain mannequin and `notes` says which model to add."""
+    files = character_models(assets_dir)
     if not files:
         return {}
+    d = os.path.join(assets_dir, "characters")
+    stems = {os.path.splitext(f)[0].lower(): f for f in files}
+    tags = {f: model_tags(os.path.splitext(f)[0]) for f in files}
     anims = find_animations(assets_dir)
     cast, used = {}, set()
-    for c in script["characters"]:
-        hit = next((f for f in files if os.path.splitext(f)[0].lower() == c["id"]), None)
-        if hit:
-            cast[c["id"]] = os.path.join(d, hit)
-            used.add(hit)
+    notes = notes if notes is not None else []
+
+    def fits(f, c):
+        g = tags[f]["gender"]
+        return g is None or g == c["gender"]
+
+    for c in script["characters"]:            # 1. exact id
+        f = stems.get(c["id"])
+        if f and f not in used:
+            cast[c["id"]] = os.path.join(d, f)
+            used.add(f)
     if "idle" not in anims:
+        if files and script["characters"]:
+            notes.append("Real characters need at least a standing-idle animation in animations/ "
+                         "(e.g. Mixamo 'Standing Idle'); using mannequins.")
         return cast   # without animations, rigged models would stand in a T-pose: keep mannequins
 
+    for c in script["characters"]:            # 2. the script's choice
+        if c["id"] in cast or not c.get("model"):
+            continue
+        f = stems.get(str(c["model"]).lower()) or stems.get(os.path.splitext(str(c["model"]))[0].lower())
+        if f and f not in used and fits(f, c):
+            cast[c["id"]] = os.path.join(d, f)
+            used.add(f)
+
     def score(f, c):
-        n = f.lower()
-        words = set(re.findall(r"[a-z]+", n))
+        t = tags[f]
         sc = 0
-        is_woman = bool(words & {"woman", "women", "female", "girl", "lady"})
-        is_man = bool(words & {"man", "men", "male", "boy", "guy"})
-        if c["gender"] == "woman":
-            sc += 4 if is_woman else (-6 if is_man else 0)
-        else:
-            sc += 4 if is_man else (-6 if is_woman else 0)
-        if c["age"] in words:
-            sc += 2
-        if f in used:
-            sc -= 5
+        if t["gender"] == c["gender"]:
+            sc += 6
+        if t["age"] == c.get("age"):
+            sc += 3
+        elif t["age"] and c.get("age") and t["age"] != c["age"]:
+            sc -= 2
+        role = set(re.findall(r"[a-z]+", f"{c.get('name', '')} {c['id']}".lower())) - {"the", "a", "mr", "mrs",
+                                                                                       "miss", "ms", "dr"}
+        sc += 2 * len(role & t["words"])
         return sc
 
-    for i, c in enumerate(script["characters"]):
+    # people who are on screen the most get first pick
+    screen = {}
+    for sh in script.get("shots", []):
+        for a in sh.get("characters", []):
+            screen[a["id"]] = screen.get(a["id"], 0) + 1
+    order = sorted(script["characters"], key=lambda c: (-(c["id"] == script.get("culprit")), -screen.get(c["id"], 0)))
+    for c in order:                           # 3. best match
         if c["id"] in cast:
             continue
-        ranked = sorted(files, key=lambda f: (-score(f, c), (sum(map(ord, f)) + i) % 97))
-        pick = ranked[0]
-        cast[c["id"]] = os.path.join(d, pick)
-        used.add(pick)
+        options = [f for f in files if f not in used and fits(f, c)]
+        if not options:
+            want = f"{c['gender']}" + (f" ({c['age']})" if c.get("age") else "")
+            notes.append(f"{c['name']}: no free {want} model, so a mannequin plays them. Add one to characters/ "
+                         f"with '{c['gender']}' in the file name.")
+            continue
+        pick_ = max(options, key=lambda f: (score(f, c), -files.index(f)))
+        cast[c["id"]] = os.path.join(d, pick_)
+        used.add(pick_)
     return cast
 
 
@@ -807,16 +1051,19 @@ def ensure_assets_folder(assets_dir):
     for sub in ("characters", "props", "music", "sets", "animations"):
         os.makedirs(os.path.join(assets_dir, sub), exist_ok=True)
     readme = os.path.join(assets_dir, "README.txt")
-    if not os.path.exists(readme) or "sets/" not in open(readme, encoding="utf-8", errors="ignore").read():
+    if not os.path.exists(readme) or "Standing Idle" not in open(readme, encoding="utf-8", errors="ignore").read():
         with open(readme, "w", encoding="utf-8") as f:
             f.write(
                 "Reel Studio 3D assets\n=====================\n\n"
                 "Everything here is optional. Anything missing is built from simple shapes.\n\n"
-                "characters/  Rigged characters (Mixamo FBX, T-pose, with skin). Put man/woman and\n"
-                "             young/old in the name (woman_young_casual.fbx) and the app casts them.\n"
+                "characters/  Rigged characters (Mixamo FBX, T-pose, with skin). Say who each can play in\n"
+                "             its name: man or woman, old/young, a role (Detective_Woman.fbx, OldMan_Butler.fbx).\n"
+                "             A woman is never played by a man's model, and each model plays one person.\n"
                 "             A file named exactly like a character id (guard.fbx) is always used for it.\n"
-                "animations/  Mixamo animations (FBX, without skin, 30 fps; walk/run 'In Place'):\n"
-                "             idle walk run sit talk point drink collapse nervous look hands_up turn .fbx\n"
+                "animations/  Mixamo animations (FBX, without skin, 30 fps; walking/running 'In Place').\n"
+                "             Mixamo's own names work: Standing Idle, Walking, Running, Talking, Sitting Idle,\n"
+                "             Pointing, Drinking, Dying, Nervous Look Around, Opening, Knocking, Picking Up,\n"
+                "             Talking On Phone, Typing, Sneak Walk, Crying, Angry, Thinking, Surrender.\n"
                 "props/       Prop models named by prop id or prop type, e.g. keycard.glb, painting.glb.\n"
                 "music/       Background music (mp3/wav/m4a/ogg). Put a mood word in the file name\n"
                 "             (tense, dark, mystery, sad, upbeat) and the best match is used.\n\n"
@@ -833,15 +1080,29 @@ def ensure_assets_folder(assets_dir):
 def asset_report(script, assets_dir):
     have = scan_assets(assets_dir)
     found, missing = [], []
-    cast = cast_characters(script, assets_dir)
+    notes = []
+    cast = cast_characters(script, assets_dir, notes)
     for c in script["characters"]:
         hit = os.path.basename(cast[c["id"]]) if c["id"] in cast else None
         (found if hit else missing).append(f"{c['name']} -> {hit}" if hit else f"{c['name']} (mannequin)")
+    anims = find_animations(assets_dir)
+    if cast:
+        need = {}
+        for sh in script["shots"]:
+            for a in sh["characters"]:
+                if a["id"] in cast:
+                    chain = ACTION_ANIMS.get(a["action"], ["idle"])
+                    if chain[0] not in anims:
+                        need.setdefault(chain[0], a["action"])
+        for k, act in need.items():
+            got = next((x for x in ACTION_ANIMS.get(act, []) if x in anims), "idle")
+            notes.append(f"No '{k}' animation: '{act}' plays {got} instead. Add a Mixamo '{MIXAMO_NAMES.get(k, k)}'.")
     for p in script["props"]:
         keys = {p["id"], p["type"], str(p.get("asset") or "").lower()}
         hit = next((n for n in have["props"] if n.lower() in keys), None)
         (found if hit else missing).append(f"prop '{p['id']}'" + (f" -> {hit}" if hit else f" (built-in {p['type']})"))
-    return {"found": found, "builtin": missing, "music": have["music"]}
+    return {"found": found, "builtin": missing, "music": have["music"], "notes": notes,
+            "animations": sorted(anims)}
 
 
 # ================================================================= voice (Kokoro, local)
@@ -1673,6 +1934,15 @@ def batch_script_prompt(ideas, assets, loop=True):
             f"where each script has exactly this shape:{schema}")
 
 
+def prompt_assets(assets_dir):
+    """What the script prompt is told about the user's files: models with who they can play,
+    and the animations that were recognised (by their app name, whatever the file is called)."""
+    have = scan_assets(assets_dir)
+    have["characters"] = describe_models(assets_dir)
+    have["animations"] = sorted(find_animations(assets_dir))
+    return have
+
+
 def cmd_script_prompt(a):
     ensure_assets_folder(a.assets_dir)
     idea = json.loads(read_text(a.idea_file))
@@ -1681,9 +1951,9 @@ def cmd_script_prompt(a):
         if len(idea) == 1:
             idea = idea[0]
         else:
-            emit("done", prompt=batch_script_prompt(idea, scan_assets(a.assets_dir), loop), batch=len(idea))
+            emit("done", prompt=batch_script_prompt(idea, prompt_assets(a.assets_dir), loop), batch=len(idea))
             return
-    emit("done", prompt=script_prompt(idea, scan_assets(a.assets_dir), loop))
+    emit("done", prompt=script_prompt(idea, prompt_assets(a.assets_dir), loop))
 
 
 def _report(script, assets_dir):
@@ -1813,7 +2083,7 @@ def prepare(a, settings, script, work, mode):
             last = s_["start"] + 0.5
             thunder.append(round(last, 2))
     plan = dict(script, shots=timed, total_frames=int(round(total * FPS)), fx=fx, surfaces=surfaces, hdri=hdri,
-                cast=cast, animations=anims, thunder=thunder,
+                cast=cast, animations=anims, action_anims=ACTION_ANIMS, thunder=thunder,
                 samples=int(settings.get("storySamples", 48)),
                 resolution_percent=settings.get("storyTestPercent"), samples_override=settings.get("storyTestSamples"))
     plan_path = os.path.join(work, "plan.json")
